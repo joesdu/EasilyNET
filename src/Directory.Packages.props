@@ -16,11 +16,11 @@
   <ItemGroup>
     <PackageVersion Include="BouncyCastle.Cryptography" Version="2.8.0-beta.349" />
     <PackageVersion Include="MongoDB.Analyzer" Version="2.0.0" />
-    <PackageVersion Include="MongoDB.Driver" Version="3.13.0" />
-    <PackageVersion Include="RabbitMQ.Client" Version="7.3.0-beta.0" />
-    <PackageVersion Include="Spectre.Console.Json" Version="0.57.3-alpha.0.29" />
+    <PackageVersion Include="MongoDB.Driver" Version="3.14.1" />
+    <PackageVersion Include="RabbitMQ.Client" Version="7.3.0" />
+    <PackageVersion Include="Spectre.Console.Json" Version="0.57.3-alpha.0.58" />
     <!--microsoft asp.net core -->
-    <PackageVersion Include="Microsoft.Extensions.Resilience" Version="11.0.0" />
+    <PackageVersion Include="Microsoft.Extensions.Resilience" Version="11.0.1" />
     <!--microsoft source generator-->
     <!--<PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="3.12.0-beta1.25218.8" />-->
     <!--<PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.0.0" />-->
