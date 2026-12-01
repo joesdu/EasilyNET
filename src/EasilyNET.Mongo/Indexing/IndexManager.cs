@@ -37,7 +37,8 @@ internal static class IndexManager
                 var indexDef = new IndexDefinition
                 {
                     Name = indexName,
-                    Keys = indexDoc["key"].AsBsonDocument,
+                    // 规范化后再参与比较: 文本索引以 {_fts:"text",_ftsx:1} 返回,数值方向可能是 double/long
+                    Keys = NormalizeKeys(indexDoc["key"].AsBsonDocument, indexDoc.GetValue("weights", BsonNull.Value) as BsonDocument),
                     Unique = indexDoc.Contains("unique") && indexDoc["unique"].AsBoolean,
                     Sparse = indexDoc.Contains("sparse") && indexDoc["sparse"].AsBoolean,
                     // expireAfterSeconds may be stored as Int32/Int64/Double; ToInt32() coerces, AsInt32 would throw.
@@ -96,13 +97,24 @@ internal static class IndexManager
             if (matchingIndex is not null)
             {
                 processedExistingIndexes.Add(matchingIndex.Name);
-                // 找到相同字段的索引，比较定义
-                if (matchingIndex.Equals(requiredIndex))
+                // 找到相同字段的索引，比较定义(不比较名称: 名称不同但键与选项一致的索引视为已满足,不删除重建)
+                if (IsSatisfiedBy(matchingIndex, requiredIndex))
                 {
-                    if (logger is not null && logger.IsEnabled(LogLevel.Debug))
+                    if (matchingIndex.Name != requiredIndex.Name && logger is not null && logger.IsEnabled(LogLevel.Information))
+                    {
+                        logger.LogInformation("Index {RequiredName} is already satisfied by existing index {ExistingName} in collection {CollectionName} (same keys and options, different name); keeping the existing index.", requiredIndex.Name, matchingIndex.Name, collectionName);
+                    }
+                    else if (logger is not null && logger.IsEnabled(LogLevel.Debug))
                     {
                         // 定义相同，跳过
                         logger.LogDebug("Index with fields {Fields} already exists with matching definition (name: {IndexName}).", string.Join(", ", requiredIndex.Keys.Names), matchingIndex.Name);
+                    }
+                }
+                else if (IsProtected(options, matchingIndex.Name))
+                {
+                    if (logger is not null && logger.IsEnabled(LogLevel.Warning))
+                    {
+                        logger.LogWarning("Index {IndexName} in collection {CollectionName} differs from the required definition but is protected by ProtectedIndexPrefixes; leaving it unchanged.", matchingIndex.Name, collectionName);
                     }
                 }
                 else
@@ -143,6 +155,14 @@ internal static class IndexManager
                 if (existingIndexes.ContainsKey(requiredIndex.Name))
                 {
                     processedExistingIndexes.Add(requiredIndex.Name);
+                    if (IsProtected(options, requiredIndex.Name))
+                    {
+                        if (logger is not null && logger.IsEnabled(LogLevel.Warning))
+                        {
+                            logger.LogWarning("Index name {IndexName} in collection {CollectionName} is used by a protected index with different keys; skipping creation.", requiredIndex.Name, collectionName);
+                        }
+                        continue;
+                    }
                     if (logger is not null && logger.IsEnabled(LogLevel.Warning))
                     {
                         logger.LogWarning("Index name collision detected for {IndexName} in collection {CollectionName}. Dropping existing index with different keys.", requiredIndex.Name, collectionName);
@@ -194,7 +214,7 @@ internal static class IndexManager
                 continue;
             }
             // 检查是否为受保护的索引前缀
-            if (options.ProtectedIndexPrefixes.Count > 0 && options.ProtectedIndexPrefixes.Any(prefix => existingIndexName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+            if (IsProtected(options, existingIndexName))
             {
                 if (logger is not null && logger.IsEnabled(LogLevel.Information))
                 {
@@ -365,6 +385,100 @@ internal static class IndexManager
     /// </summary>
     private static bool IndexKeysEqual(BsonDocument keys1, BsonDocument keys2)
     {
-        return keys1.ElementCount == keys2.ElementCount && keys1.All(element1 => keys2.Contains(element1.Name) && keys2[element1.Name].Equals(element1.Value));
+        if (keys1.ElementCount != keys2.ElementCount)
+        {
+            return false;
+        }
+        // 普通字段的顺序有意义(复合索引),按位置比较;
+        // 文本字段的顺序由服务端 weights 决定、不一定与属性声明顺序一致,按集合比较
+        var plain1 = keys1.Where(e => !IsTextKey(e)).ToList();
+        var plain2 = keys2.Where(e => !IsTextKey(e)).ToList();
+        if (plain1.Count != plain2.Count)
+        {
+            return false;
+        }
+        for (var i = 0; i < plain1.Count; i++)
+        {
+            if (plain1[i].Name != plain2[i].Name || !KeyValueEquals(plain1[i].Value, plain2[i].Value))
+            {
+                return false;
+            }
+        }
+        var text1 = keys1.Where(IsTextKey).Select(e => e.Name).ToHashSet(StringComparer.Ordinal);
+        return text1.SetEquals(keys2.Where(IsTextKey).Select(e => e.Name));
+
+        static bool IsTextKey(BsonElement e) => e.Value is BsonString { Value: "text" };
     }
+
+    // 数值方向按数值比较: 部分工具(旧版 shell、GUI)以 double 发送 1/-1,BsonInt32(1).Equals(BsonDouble(1.0)) 为 false
+    private static bool KeyValueEquals(BsonValue v1, BsonValue v2) => v1.IsNumeric && v2.IsNumeric ? v1.ToDouble().Equals(v2.ToDouble()) : v1.Equals(v2);
+
+    private static bool IsProtected(BasicClientOptions options, string indexName) =>
+        options.ProtectedIndexPrefixes.Count > 0 && options.ProtectedIndexPrefixes.Any(prefix => indexName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// 把 listIndexes 返回的键规范化为与本库生成的定义相同的形式:
+    /// 文本索引的 {_fts:"text", _ftsx:1} 按 weights 中的字段还原为 {field:"text", ...}(保留前后的普通字段);整数值的数值方向统一为 Int32
+    /// </summary>
+    internal static BsonDocument NormalizeKeys(BsonDocument keys, BsonDocument? weights)
+    {
+        var normalized = new BsonDocument();
+        foreach (var element in keys)
+        {
+            switch (element.Name)
+            {
+                case "_fts":
+                    if (weights is not null)
+                    {
+                        foreach (var weight in weights)
+                        {
+                            normalized[weight.Name] = "text";
+                        }
+                    }
+                    break;
+                case "_ftsx":
+                    break;
+                default:
+                    var value = element.Value;
+                    normalized[element.Name] = value.IsNumeric && value.ToDouble() is var d && d == Math.Truncate(d) && d is >= int.MinValue and <= int.MaxValue
+                                                   ? new BsonInt32((int)d)
+                                                   : value;
+                    break;
+            }
+        }
+        return normalized;
+    }
+
+    /// <summary>
+    /// 判断现有索引是否满足所需定义(不比较名称)。
+    /// 服务端总会为文本索引返回 weights(默认各字段为 1)与 default_language(默认 english),
+    /// 因此只有在所需定义显式指定了这些选项时才比较
+    /// </summary>
+    internal static bool IsSatisfiedBy(IndexDefinition existing, IndexDefinition required)
+    {
+        if (!IndexKeysEqual(existing.Keys, required.Keys) ||
+            existing.Unique != required.Unique ||
+            existing.Sparse != required.Sparse ||
+            existing.ExpireAfterSeconds != required.ExpireAfterSeconds ||
+            existing.Collation?.Locale != required.Collation?.Locale)
+        {
+            return false;
+        }
+        if (required.Weights is not null)
+        {
+            if (existing.Weights is null || !WeightsEqual(existing.Weights, required.Weights))
+            {
+                return false;
+            }
+        }
+        else if (existing.Weights is not null && existing.Weights.Any(w => !w.Value.IsNumeric || w.Value.ToDouble() != 1d))
+        {
+            return false;
+        }
+        return required.DefaultLanguage is null || string.Equals(existing.DefaultLanguage, required.DefaultLanguage, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool WeightsEqual(BsonDocument existing, BsonDocument required) =>
+        existing.ElementCount == required.ElementCount &&
+        required.All(r => existing.TryGetValue(r.Name, out var e) && KeyValueEquals(e, r.Value));
 }

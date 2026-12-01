@@ -242,22 +242,30 @@ builder.Services.AddMongoContext<MyDbContext>(builder.Configuration, c =>
 
 ### DateOnly / TimeOnly
 
-官方新版驱动已支持，本库额外提供字符串和 Ticks 两种存储方式以兼容历史数据：
+**TimeOnly 默认使用驱动官方的 `TimeOnlySerializer`（Int64 Ticks），无需任何注册。**
+如果库中已有本库早期版本以字符串写入的数据，需要显式启用兼容模式：
 
 ```csharp
-// 字符串格式（默认 "yyyy-MM-dd" 和 "HH:mm:ss.ffffff"，便于阅读和查询）
-builder.Services.RegisterSerializer(new DateOnlySerializerAsString());
-builder.Services.RegisterSerializer(new TimeOnlySerializerAsString());
-
-// 自定义格式
-builder.Services.RegisterSerializer(new DateOnlySerializerAsString("yyyy/MM/dd"));
-
-// Ticks 格式（long 类型，节省空间，适合高频时间字段）
-builder.Services.RegisterSerializer(new DateOnlySerializerAsTicks());
-builder.Services.RegisterSerializer(new TimeOnlySerializerAsTicks());
+// 兼容旧数据: 读写字符串格式(默认 "HH:mm:ss.ffffff");读取时同时接受旧字符串与官方 Ticks
+builder.Services.RegisterLegacyTimeOnlySerializer();
+// 迁移: 两种格式都能读,写入时改为官方 Ticks;数据迁移完成后删除这行即可回到官方默认方案
+builder.Services.RegisterLegacyTimeOnlySerializer(writeOfficialFormat: true);
 ```
 
-> ⚠️ 同一类型全局只能注册一种方案，String 和 Ticks 方式不能同时注册。
+> `TimeOnlySerializerAsTicks` 已过时：它与官方默认方案存储的是同样的 Int64 Ticks，直接删除注册即可，已有数据不受影响。
+
+DateOnly 可选字符串或 Ticks 存储方式：
+
+```csharp
+// 字符串格式（默认 "yyyy-MM-dd"，便于阅读和查询）
+builder.Services.RegisterSerializer(new DateOnlySerializerAsString());
+// 自定义格式
+builder.Services.RegisterSerializer(new DateOnlySerializerAsString("yyyy/MM/dd"));
+// Ticks 格式（long 类型，节省空间）
+builder.Services.RegisterSerializer(new DateOnlySerializerAsTicks());
+```
+
+> ⚠️ 同一类型全局只能注册一种方案，且必须在使用 MongoDB 之前注册。
 
 ### 动态 / JSON 类型
 
@@ -272,6 +280,8 @@ builder.Services.RegisterSerializer(new JsonObjectSerializer());
 
 > ⚠️ `JsonNode` 反序列化不支持 Unicode 转义字符；若需要跨系统序列化，请将 `JsonSerializerOptions.Encoder` 设为
 `JavaScriptEncoder.UnsafeRelaxedJsonEscaping`。
+
+> ℹ️ 没有对应 JSON 原生类型的 BSON 值（ObjectId、日期、Decimal128、二进制/UUID、时间戳、正则等）读出为 MongoDB Extended JSON v2 对象，例如 `{"$oid": "..."}`、`{"$date": "2026-12-01T08:30:00Z"}`、`{"$numberDecimal": "12.34"}`。写回时这些对象会还原为原来的 BSON 类型，因此“读取 → 修改 → 写回”不会把 ObjectId、日期等变成字符串。新建值时也可以直接写这种形式，例如 `node["ownerId"] = new JsonObject { ["$oid"] = id.ToString() }`。
 
 ### 枚举键字典
 
@@ -387,6 +397,11 @@ public class AuditLog
 ```csharp
 builder.Services.AddMongoCappedCollectionCreation<MyDbContext>();
 ```
+
+> **多个 MongoContext 时的归属规则**（固定集合、时序集合、带 `CollectionName` 的搜索索引通用）：
+> 1. 特性上设置了 `ContextType` 时，只在该上下文的数据库中创建，例如 `[CappedCollection("audit_logs", 50_000_000, ContextType = typeof(AuditDbContext))]`；
+> 2. 否则，只在声明了 `IMongoCollection<该实体>` 属性的上下文中创建；
+> 3. 都没有时：只注册了一个上下文则归它；注册了多个上下文则跳过并记录警告，请设置 `ContextType`。
 
 > ⚠️ Capped 集合不支持删除单个文档（只能 `drop` 整个集合）。
 
@@ -793,7 +808,7 @@ internal sealed class MongoModule : AppModule
 
         // 序列化器
         context.Services.RegisterSerializer(new DateOnlySerializerAsString());
-        context.Services.RegisterSerializer(new TimeOnlySerializerAsString());
+        // TimeOnly 使用驱动官方默认方案;兼容旧字符串数据时: context.Services.RegisterLegacyTimeOnlySerializer();
         context.Services.RegisterSerializer(new JsonNodeSerializer());
         context.Services.RegisterSerializer(new JsonObjectSerializer());
         context.Services.RegisterDynamicSerializer();
@@ -1095,9 +1110,9 @@ builder.Services.ConfigureMongoConventions(c =>
 ### 5.2 自定义序列化器（在 `AddMongoContext` 之后注册）
 
 ```csharp
-// DateOnly / TimeOnly —— 字符串可读，或 Ticks 省空间（二者同类型只能选其一）
+// DateOnly —— 字符串可读，或 Ticks 省空间（二者同类型只能选其一）
 builder.Services.RegisterSerializer(new DateOnlySerializerAsString());     // 默认 "yyyy-MM-dd"
-builder.Services.RegisterSerializer(new TimeOnlySerializerAsString());     // 默认 "HH:mm:ss.ffffff"
+// TimeOnly 默认使用驱动官方方案(Int64 Ticks);已有旧字符串数据时: builder.Services.RegisterLegacyTimeOnlySerializer();
 // builder.Services.RegisterSerializer(new DateOnlySerializerAsTicks());
 
 // 动态类型 / 匿名对象（快速验证、原型）

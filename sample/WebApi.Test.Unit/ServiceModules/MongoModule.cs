@@ -75,7 +75,10 @@ internal sealed class MongoModule : AppModule
             };
         });
         context.Services.RegisterSerializer(new DateOnlySerializerAsString());
-        context.Services.RegisterSerializer(new TimeOnlySerializerAsString());
+        // TimeOnly 默认使用驱动官方的 TimeOnlySerializer(Int64 Ticks),无需注册。
+        // 若已有旧版本写入的字符串格式数据,需显式启用兼容模式:
+        // context.Services.RegisterLegacyTimeOnlySerializer();                          // 读写旧字符串格式
+        // context.Services.RegisterLegacyTimeOnlySerializer(writeOfficialFormat: true); // 迁移: 读两种格式,写官方格式
         context.Services.RegisterSerializer(new JsonNodeSerializer());
         context.Services.RegisterSerializer(new JsonObjectSerializer());
         context.Services.RegisterDynamicSerializer();

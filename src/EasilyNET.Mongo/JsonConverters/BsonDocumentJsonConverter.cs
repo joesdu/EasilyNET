@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using MongoDB.Bson;
@@ -136,8 +137,19 @@ public sealed class BsonDocumentJsonConverter : JsonConverter<BsonDocument?>
                 writer.WriteNumberValue(bsonValue.AsInt64);
                 break;
             case BsonType.Double:
-                writer.WriteNumberValue(bsonValue.AsDouble);
+            {
+                // JSON 没有 NaN/Infinity,WriteNumberValue 会抛异常导致整个 HTTP 响应失败;按字符串写出(与 Decimal128 分支一致)
+                var d = bsonValue.AsDouble;
+                if (double.IsFinite(d))
+                {
+                    writer.WriteNumberValue(d);
+                }
+                else
+                {
+                    writer.WriteStringValue(d.ToString(CultureInfo.InvariantCulture));
+                }
                 break;
+            }
             case BsonType.String:
                 writer.WriteStringValue(bsonValue.AsString);
                 break;

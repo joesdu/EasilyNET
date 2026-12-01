@@ -10,9 +10,10 @@ namespace EasilyNET.Mongo.SearchIndex;
 internal static class SearchIndexManager
 {
     /// <summary>
-    /// 获取集合上现有的所有 Search Index
+    /// 获取集合上现有的所有 Search Index。无法列出(部署不支持 Atlas Search 或列举失败)时返回 null,调用方应跳过管理,
+    /// 而不是把"未知"当作"不存在"去逐个创建(每个都会失败并记录错误)
     /// </summary>
-    internal static async Task<Dictionary<string, BsonDocument>> GetExistingSearchIndexesAsync(IMongoCollection<BsonDocument> collection, ILogger? logger, CancellationToken ct = default)
+    internal static async Task<Dictionary<string, BsonDocument>?> GetExistingSearchIndexesAsync(IMongoCollection<BsonDocument> collection, ILogger? logger, CancellationToken ct = default)
     {
         var indexes = new Dictionary<string, BsonDocument>(StringComparer.Ordinal);
         try
@@ -37,6 +38,7 @@ internal static class SearchIndexManager
             {
                 logger.LogWarning("Atlas Search is not available on this MongoDB deployment. Search index management will be skipped.");
             }
+            return null;
         }
         catch (Exception ex)
         {
@@ -45,6 +47,7 @@ internal static class SearchIndexManager
                 logger.LogWarning(ex, "Failed to list search indexes for collection {CollectionName}. Search index management will be skipped.",
                     collection.CollectionNamespace.CollectionName);
             }
+            return null;
         }
         return indexes;
     }

@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Text.Json.Nodes;
 using MongoDB.Bson;
 using MongoDB.Bson.IO;
@@ -16,6 +17,17 @@ namespace EasilyNET.Mongo.Serializers;
 ///         <para xml:lang="zh">
 ///         该序列化器处理 <see cref="JsonNode" /> 对象的序列化和反序列化。
 ///         </para>
+///         <para xml:lang="en">
+///         BSON values without a native JSON type (ObjectId, DateTime, Decimal128, Binary/UUID, Timestamp, RegularExpression, JavaScript, Symbol,
+///         MinKey/MaxKey, Undefined) are read as MongoDB Extended JSON v2 (relaxed) objects, e.g. <c>{"$oid": "..."}</c> or <c>{"$date": "..."}</c>.
+///         When written back, these objects are converted to the original BSON type, so a read-modify-write round trip preserves data types.
+///         JSON-native values (string, number, bool, null, object, array) stay plain.
+///         </para>
+///         <para xml:lang="zh">
+///         没有对应 JSON 原生类型的 BSON 值(ObjectId、DateTime、Decimal128、Binary/UUID、Timestamp、正则、JavaScript、Symbol、MinKey/MaxKey、Undefined)
+///         读出为 MongoDB Extended JSON v2(relaxed)对象,例如 <c>{"$oid": "..."}</c>、<c>{"$date": "..."}</c>;写回时这些对象会还原为原来的 BSON 类型,
+///         因此"读取-修改-写回"不会改变数据类型。JSON 原生类型(字符串、数字、布尔、null、对象、数组)保持原样。
+///         </para>
 ///         <example>
 ///             <para xml:lang="en">Usage:</para>
 ///             <para xml:lang="zh">使用方法:</para>
@@ -29,6 +41,15 @@ namespace EasilyNET.Mongo.Serializers;
 /// </summary>
 public sealed class JsonNodeSerializer : SerializerBase<JsonNode?>
 {
+    // Extended JSON v2 包装对象允许出现的键(含旧版 $regex/$options、$binary+$type、$code+$scope 组合)
+    private static readonly FrozenSet<string> ExtendedJsonKeys = FrozenSet.ToFrozenSet([
+        "$oid", "$date", "$numberDecimal", "$numberLong", "$numberInt", "$numberDouble",
+        "$binary", "$uuid", "$type", "$timestamp", "$regularExpression", "$regex", "$options",
+        "$code", "$scope", "$symbol", "$minKey", "$maxKey", "$undefined", "$dbPointer"
+    ], StringComparer.Ordinal);
+
+    private static readonly JsonWriterSettings RelaxedJson = new() { OutputMode = JsonOutputMode.RelaxedExtendedJson };
+
     /// <inheritdoc />
     public override void Serialize(BsonSerializationContext context, BsonSerializationArgs args, JsonNode? value)
     {
@@ -48,6 +69,10 @@ public sealed class JsonNodeSerializer : SerializerBase<JsonNode?>
         switch (node)
         {
             case JsonObject obj:
+                if (TryWriteExtendedJson(writer, obj))
+                {
+                    break;
+                }
                 writer.WriteStartDocument();
                 foreach (var kvp in obj)
                 {
@@ -84,6 +109,40 @@ public sealed class JsonNodeSerializer : SerializerBase<JsonNode?>
             default:
                 throw new BsonSerializationException($"Unsupported JsonNode type: {node.GetType()}");
         }
+    }
+
+    /// <summary>
+    /// 若对象是 Extended JSON 包装(如 {"$oid": "..."}),交给驱动的 Extended JSON 解析器还原为对应的 BSON 值并写入
+    /// </summary>
+    private static bool TryWriteExtendedJson(IBsonWriter writer, JsonObject obj)
+    {
+        if (obj.Count is 0 or > 2)
+        {
+            return false;
+        }
+        foreach (var kvp in obj)
+        {
+            if (!ExtendedJsonKeys.Contains(kvp.Key))
+            {
+                return false;
+            }
+        }
+        BsonValue value;
+        try
+        {
+            value = BsonDocument.Parse($"{{\"v\":{obj.ToJsonString()}}}")["v"];
+        }
+        catch (Exception ex) when (ex is FormatException or BsonSerializationException or ArgumentException or InvalidOperationException)
+        {
+            // 键看起来像包装但内容不合法: 按普通文档写入
+            return false;
+        }
+        if (value.IsBsonDocument)
+        {
+            return false;
+        }
+        BsonValueSerializer.Instance.Serialize(BsonSerializationContext.CreateRoot(writer), value);
+        return true;
     }
 
     private static void WriteJsonValue(IBsonWriter writer, JsonValue val)
@@ -124,7 +183,40 @@ public sealed class JsonNodeSerializer : SerializerBase<JsonNode?>
         }
         else if (val.TryGetValue(out Guid g))
         {
-            writer.WriteString(g.ToString());
+            // Guid 以标准 UUID 二进制(子类型 4)存储,而不是字符串
+            writer.WriteBinaryData(new(g, GuidRepresentation.Standard));
+        }
+        else if (val.TryGetValue(out float f))
+        {
+            writer.WriteDouble(f);
+        }
+        else if (val.TryGetValue(out short sh))
+        {
+            writer.WriteInt32(sh);
+        }
+        else if (val.TryGetValue(out byte by))
+        {
+            writer.WriteInt32(by);
+        }
+        else if (val.TryGetValue(out uint ui))
+        {
+            writer.WriteInt64(ui);
+        }
+        else if (val.TryGetValue(out ulong ul))
+        {
+            // 超出 Int64 范围的无符号数按 Decimal128 存储,避免溢出
+            if (ul <= long.MaxValue)
+            {
+                writer.WriteInt64((long)ul);
+            }
+            else
+            {
+                writer.WriteDecimal128(ul);
+            }
+        }
+        else if (val.TryGetValue(out ObjectId oid))
+        {
+            writer.WriteObjectId(oid);
         }
         else
         {
@@ -170,40 +262,37 @@ public sealed class JsonNodeSerializer : SerializerBase<JsonNode?>
             case BsonType.Double:
                 return JsonValue.Create(reader.ReadDouble());
             case BsonType.Decimal128:
-                return JsonValue.Create((decimal)reader.ReadDecimal128());
             case BsonType.DateTime:
-                var millisSinceEpoch = reader.ReadDateTime();
-                var dateTime = BsonUtils.ToDateTimeFromMillisecondsSinceEpoch(millisSinceEpoch);
-                return JsonValue.Create(dateTime.ToString("o"));
             case BsonType.ObjectId:
-                return JsonValue.Create(reader.ReadObjectId().ToString());
             case BsonType.Binary:
-                return JsonValue.Create(Convert.ToBase64String(reader.ReadBinaryData().Bytes));
             case BsonType.Timestamp:
-                var rawTimestamp = reader.ReadTimestamp();
-                var bsonTimestamp = new BsonTimestamp(rawTimestamp);
-                var timestampDateTime = BsonUtils.ToDateTimeFromMillisecondsSinceEpoch(bsonTimestamp.Timestamp);
-                return JsonValue.Create(timestampDateTime.ToString("o"));
             case BsonType.RegularExpression:
-                return JsonValue.Create(reader.ReadRegularExpression().Pattern);
             case BsonType.JavaScript:
-                return JsonValue.Create(reader.ReadJavaScript());
-            case BsonType.Symbol:
-                return JsonValue.Create(reader.ReadSymbol());
             case BsonType.JavaScriptWithScope:
-                return JsonValue.Create(reader.ReadJavaScriptWithScope());
+            case BsonType.Symbol:
             case BsonType.MinKey:
-                reader.ReadMinKey();
-                return JsonValue.Create("MinKey");
             case BsonType.MaxKey:
-                reader.ReadMaxKey();
-                return JsonValue.Create("MaxKey");
             case BsonType.Undefined:
-                reader.ReadUndefined();
-                return null;
+                return ReadAsExtendedJson(reader);
             case BsonType.EndOfDocument:
             default:
                 throw new BsonSerializationException($"Cannot deserialize BsonType {currentBsonType} to JsonNode.");
         }
+    }
+
+    /// <summary>
+    /// 把没有 JSON 原生类型的 BSON 值读为 Extended JSON v2(relaxed)对象,写回时可无损还原。
+    /// 旧实现把这些值读成普通字符串(ObjectId、日期、二进制等),写回数据库后类型就变成了字符串
+    /// </summary>
+    private static JsonNode? ReadAsExtendedJson(IBsonReader reader)
+    {
+        var value = BsonValueSerializer.Instance.Deserialize(BsonDeserializationContext.CreateRoot(reader));
+        if (JsonNode.Parse(new BsonDocument("v", value).ToJson(RelaxedJson)) is not JsonObject container)
+        {
+            return null;
+        }
+        var node = container["v"];
+        container.Remove("v"); // 从临时父节点分离,才能挂到新的父节点下
+        return node;
     }
 }

@@ -57,9 +57,19 @@ public class MongoContext
     public async Task<IClientSessionHandle> StartSessionAsync(bool startTransaction = false, CancellationToken cancellationToken = default)
     {
         var session = await Client.StartSessionAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
-        if (startTransaction)
+        if (!startTransaction)
+        {
+            return session;
+        }
+        try
         {
             session.StartTransaction();
+        }
+        catch
+        {
+            // 例如单机部署不支持事务时 StartTransaction 会抛异常,此时调用方拿不到会话,必须在这里释放
+            session.Dispose();
+            throw;
         }
         return session;
     }

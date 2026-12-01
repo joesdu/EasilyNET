@@ -56,7 +56,8 @@ internal sealed class IndexCreationBackgroundService<T>(IServiceProvider service
                 logger.LogWarning("Could not resolve {DbContext} from service provider. Index creation skipped.", typeof(T).Name);
                 return;
             }
-            var options = scope.ServiceProvider.GetRequiredService<BasicClientOptions>();
+            // 按上下文类型解析选项,避免多上下文时互相串用索引管理策略
+            var options = scope.ServiceProvider.GetKeyedService<BasicClientOptions>(typeof(T)) ?? scope.ServiceProvider.GetRequiredService<BasicClientOptions>();
             await EnsureIndexesAsync(db, MongoServiceExtensionsHelpers.UseCamelCase, options, stoppingToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -96,7 +97,8 @@ internal sealed class IndexCreationBackgroundService<T>(IServiceProvider service
             {
                 continue;
             }
-            var hasIndexAttribute = entityType.GetProperties().Any(p => p.GetCustomAttributes(typeof(MongoIndexAttribute), false).Length != 0);
+            // 递归检查嵌套类型: 索引特性只标注在嵌套类型上的实体以前会被整体跳过
+            var hasIndexAttribute = IndexFieldCollector.HasIndexAttributes(entityType);
             var hasCompoundIndexAttribute = entityType.GetCustomAttributes(typeof(MongoCompoundIndexAttribute), false).Length != 0;
             if (!hasIndexAttribute && !hasCompoundIndexAttribute)
             {

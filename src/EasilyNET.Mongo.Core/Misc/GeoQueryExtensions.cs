@@ -75,34 +75,9 @@ public static class GeoQueryExtensions
         double? minDistanceMeters = null) =>
         NearSphere(field, GeoPoint.From(longitude, latitude), maxDistanceMeters, minDistanceMeters);
 
-    private static string ResolveFieldName<TDocument>(Expression<Func<TDocument, object?>> field, bool useCamelCase = false)
-    {
-        var expression = field.Body;
-        if (expression is UnaryExpression { NodeType: ExpressionType.Convert } unary)
-        {
-            expression = unary.Operand;
-        }
-        if (expression is not MemberExpression member)
-        {
-            return string.Empty;
-        }
-        // Try to get the BSON element name from the class map (respects conventions and [BsonElement])
-        var classMap = BsonClassMap.LookupClassMap(typeof(TDocument));
-        var memberMap = classMap?.GetMemberMap(member.Member.Name);
-        if (memberMap is not null)
-        {
-            return memberMap.ElementName;
-        }
-        // Fallback: use simple camelCase conversion if requested
-        var name = member.Member.Name;
-        return useCamelCase && name.Length > 0 && char.IsUpper(name[0])
-                   ? string.Create(name.Length, name, static (span, src) =>
-                   {
-                       src.CopyTo(span);
-                       span[0] = char.ToLowerInvariant(span[0]);
-                   })
-                   : name;
-    }
+    // 统一使用驱动的字段渲染规则(已按命名约定输出,因此 useCamelCase 不再需要单独处理)
+    // ReSharper disable once UnusedParameter.Local
+    private static string ResolveFieldName<TDocument>(Expression<Func<TDocument, object?>> field, bool useCamelCase = false) => FieldPathResolver.Resolve(field);
 
     extension<TDocument>(IMongoCollection<TDocument> collection)
     {
@@ -187,7 +162,7 @@ public static class GeoQueryExtensions
                 pipeline.Add(new("$limit", options.Limit.Value));
             }
             var bsonCollection = collection.Database.GetCollection<BsonDocument>(collection.CollectionNamespace.CollectionName);
-            return await bsonCollection.Aggregate<BsonDocument>(pipeline, cancellationToken: cancellationToken).ToListAsync(cancellationToken).ConfigureAwait(false);
+            return await (await bsonCollection.AggregateAsync<BsonDocument>(pipeline, cancellationToken: cancellationToken).ConfigureAwait(false)).ToListAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 }

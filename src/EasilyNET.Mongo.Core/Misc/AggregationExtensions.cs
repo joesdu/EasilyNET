@@ -20,22 +20,8 @@ namespace EasilyNET.Mongo.Core.Misc;
 /// </summary>
 public static class AggregationExtensions
 {
-    private static string ResolveFieldName<TDocument>(Expression<Func<TDocument, object?>> field)
-    {
-        var expression = field.Body;
-        if (expression is UnaryExpression { NodeType: ExpressionType.Convert } unary)
-        {
-            expression = unary.Operand;
-        }
-        if (expression is MemberExpression member)
-        {
-            // Try to get the BSON element name from the class map (respects conventions and [BsonElement])
-            var classMap = BsonClassMap.LookupClassMap(typeof(TDocument));
-            var memberMap = classMap?.GetMemberMap(member.Member.Name);
-            return memberMap?.ElementName ?? member.Member.Name;
-        }
-        return string.Empty;
-    }
+    // 统一使用驱动的字段渲染规则,支持嵌套路径、[BsonElement]、Id→_id 与命名约定
+    private static string ResolveFieldName<TDocument>(Expression<Func<TDocument, object?>> field) => FieldPathResolver.Resolve(field);
 
     extension<TDocument>(IMongoCollection<TDocument> collection)
     {
@@ -82,7 +68,7 @@ public static class AggregationExtensions
             }
             pipeline.Add(new("$unwind", unwindDoc));
             var bsonCollection = collection.Database.GetCollection<BsonDocument>(collection.CollectionNamespace.CollectionName);
-            return await bsonCollection.Aggregate<BsonDocument>(pipeline, options, cancellationToken).ToListAsync(cancellationToken).ConfigureAwait(false);
+            return await (await bsonCollection.AggregateAsync<BsonDocument>(pipeline, options, cancellationToken).ConfigureAwait(false)).ToListAsync(cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -114,12 +100,12 @@ public static class AggregationExtensions
             }));
             pipeline.Add(new("$sort", new BsonDocument("count", -1)));
             var bsonCollection = collection.Database.GetCollection<BsonDocument>(collection.CollectionNamespace.CollectionName);
-            var results = await bsonCollection.Aggregate<BsonDocument>(pipeline, options).ToListAsync(cancellationToken).ConfigureAwait(false);
+            var results = await (await bsonCollection.AggregateAsync<BsonDocument>(pipeline, options, cancellationToken).ConfigureAwait(false)).ToListAsync(cancellationToken).ConfigureAwait(false);
             var dict = new Dictionary<string, long>();
             foreach (var doc in results)
             {
                 var key = doc["_id"].IsBsonNull ? "(null)" : doc["_id"].ToString()!;
-                dict[key] = doc["count"].AsInt64;
+                dict[key] = doc["count"].ToInt64(); // $sum:1 在不溢出时返回 Int32,AsInt64 会抛 InvalidCastException
             }
             return dict;
         }
@@ -152,7 +138,7 @@ public static class AggregationExtensions
             }
             var pipeline = new List<BsonDocument> { new("$bucket", bucketStage) };
             var bsonCollection = collection.Database.GetCollection<BsonDocument>(collection.CollectionNamespace.CollectionName);
-            return await bsonCollection.Aggregate<BsonDocument>(pipeline, options, cancellationToken).ToListAsync(cancellationToken).ConfigureAwait(false);
+            return await (await bsonCollection.AggregateAsync<BsonDocument>(pipeline, options, cancellationToken).ConfigureAwait(false)).ToListAsync(cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -173,7 +159,7 @@ public static class AggregationExtensions
             }
             var pipeline = new List<BsonDocument> { new("$facet", facetDoc) };
             var bsonCollection = collection.Database.GetCollection<BsonDocument>(collection.CollectionNamespace.CollectionName);
-            var results = await bsonCollection.Aggregate<BsonDocument>(pipeline, options, cancellationToken).ToListAsync(cancellationToken).ConfigureAwait(false);
+            var results = await (await bsonCollection.AggregateAsync<BsonDocument>(pipeline, options, cancellationToken).ConfigureAwait(false)).ToListAsync(cancellationToken).ConfigureAwait(false);
             return results.Count > 0 ? results[0] : [];
         }
     }

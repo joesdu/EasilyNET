@@ -1,6 +1,7 @@
 using System.Reflection;
 using EasilyNET.Core.Misc;
 using EasilyNET.Mongo.Core;
+using EasilyNET.Mongo.Helpers;
 using EasilyNET.Mongo.Core.Attributes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -66,13 +67,34 @@ internal sealed class TimeSeriesCollectionBackgroundService<T>(IServiceProvider 
         }
     }
 
+    /// <summary>
+    /// 只处理属于当前上下文 <typeparamref name="T" /> 的实体,避免多上下文时在每个数据库里都创建一份时序集合
+    /// </summary>
+    private bool IsOwnedByContext(Type entityType, Type? declaredContext)
+    {
+        switch (MongoContextEntityMap.Resolve(entityType, declaredContext, typeof(T)))
+        {
+            case EntityOwnership.Owned:
+                return true;
+            case EntityOwnership.Ambiguous:
+                if (logger.IsEnabled(LogLevel.Warning))
+                {
+                    logger.LogWarning("Time-series collection definition on {EntityType} is skipped for {Context}: several MongoContexts are registered and none declares an IMongoCollection<{EntityType}> property. Set TimeSeriesCollectionAttribute.ContextType to choose the context.",
+                        entityType.Name, typeof(T).Name, entityType.Name);
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
     private async Task EnsureTimeSeriesCollectionsAsync(IMongoDatabase db, HashSet<string> existingCollections, CancellationToken ct)
     {
         foreach (var type in CachedTimeSeriesTypes.Value)
         {
             ct.ThrowIfCancellationRequested();
             var attribute = type.GetCustomAttribute<TimeSeriesCollectionAttribute>(false);
-            if (attribute is null)
+            if (attribute is null || !IsOwnedByContext(type, attribute.ContextType))
             {
                 continue;
             }
@@ -156,9 +178,9 @@ internal sealed class TimeSeriesCollectionBackgroundService<T>(IServiceProvider 
                     var keys = keyDoc.AsBsonDocument;
                     // ReSharper disable once InvertIf
                     if (keys.Contains(metaFieldName) &&     // 检查键是否包含 metaField
-                        keys[metaFieldName].AsInt32 == 1 && // 检查 metaField 的索引方向是否为升序
+                        keys[metaFieldName] is { IsNumeric: true } metaValue && metaValue.ToInt32() == 1 && // 检查 metaField 的索引方向是否为升序
                         keys.Contains(timeFieldName) &&     // 检查键是否包含 timeField
-                        keys[timeFieldName].AsInt32 == 1 && // or -1 depending on desired sort for timeField in this compound index // 检查 timeField 的索引方向是否为升序（或根据需要为降序）
+                        keys[timeFieldName] is { IsNumeric: true } timeValue && timeValue.ToInt32() == 1 && // or -1 depending on desired sort for timeField in this compound index // 检查 timeField 的索引方向是否为升序（或根据需要为降序）
                         keys.ElementCount == 2)             // 检查是否为包含两个字段的复合索引
                     {
                         indexExists = true;

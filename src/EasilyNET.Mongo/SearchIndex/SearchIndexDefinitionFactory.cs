@@ -1,3 +1,4 @@
+using EasilyNET.Mongo.Helpers;
 using System.Collections;
 using System.Reflection;
 using EasilyNET.Core.Misc;
@@ -52,11 +53,17 @@ internal static class SearchIndexDefinitionFactory
         return definition;
     }
 
-    private static void CollectSearchFields(Type type, bool useCamelCase, string? parentPath, string indexName, BsonDocument fields)
+    private static void CollectSearchFields(Type type, bool useCamelCase, string? parentPath, string indexName, BsonDocument fields, HashSet<Type>? visiting = null)
     {
+        // 防止自引用/互相引用的实体无限递归(StackOverflowException 无法捕获,会直接终止进程)
+        visiting ??= [];
+        if (!visiting.Add(type))
+        {
+            return;
+        }
         foreach (var prop in type.GetProperties(BindingFlags.Instance | BindingFlags.Public))
         {
-            var fieldName = useCamelCase ? prop.Name.ToLowerCamelCase() : prop.Name;
+            var fieldName = BsonElementNameResolver.GetElementName(type, prop, useCamelCase); // 与驱动序列化一致: 遵循 [BsonElement]、Id→_id 与命名约定
             var fullPath = string.IsNullOrEmpty(parentPath) ? fieldName : $"{parentPath}.{fieldName}";
             var searchAttrs = prop.GetCustomAttributes<SearchFieldAttribute>(false)
                                   .Where(a => a.IndexName == indexName)
@@ -88,9 +95,10 @@ internal static class SearchIndexDefinitionFactory
                 !propType.Assembly.GetName().Name!.StartsWith("System", StringComparison.OrdinalIgnoreCase) &&
                 !propType.Assembly.GetName().Name!.StartsWith("MongoDB", StringComparison.OrdinalIgnoreCase))
             {
-                CollectSearchFields(propType, useCamelCase, fullPath, indexName, fields);
+                CollectSearchFields(propType, useCamelCase, fullPath, indexName, fields, visiting);
             }
         }
+        visiting.Remove(type);
     }
 
     private static BsonDocument BuildSearchFieldMapping(SearchFieldAttribute attr)
@@ -135,7 +143,7 @@ internal static class SearchIndexDefinitionFactory
     {
         foreach (var prop in type.GetProperties(BindingFlags.Instance | BindingFlags.Public))
         {
-            var fieldName = useCamelCase ? prop.Name.ToLowerCamelCase() : prop.Name;
+            var fieldName = BsonElementNameResolver.GetElementName(type, prop, useCamelCase); // 与驱动序列化一致: 遵循 [BsonElement]、Id→_id 与命名约定
             var fullPath = string.IsNullOrEmpty(parentPath) ? fieldName : $"{parentPath}.{fieldName}";
             var vectorAttr = prop.GetCustomAttribute<VectorFieldAttribute>(false);
             if (vectorAttr is null || vectorAttr.IndexName != indexName)
@@ -186,7 +194,7 @@ internal static class SearchIndexDefinitionFactory
     {
         foreach (var prop in type.GetProperties(BindingFlags.Instance | BindingFlags.Public))
         {
-            var fieldName = useCamelCase ? prop.Name.ToLowerCamelCase() : prop.Name;
+            var fieldName = BsonElementNameResolver.GetElementName(type, prop, useCamelCase); // 与驱动序列化一致: 遵循 [BsonElement]、Id→_id 与命名约定
             var fullPath = string.IsNullOrEmpty(parentPath) ? fieldName : $"{parentPath}.{fieldName}";
             var autoEmbedAttr = prop.GetCustomAttribute<AutoEmbeddingFieldAttribute>(false);
             if (autoEmbedAttr is null || autoEmbedAttr.IndexName != indexName)
@@ -215,7 +223,7 @@ internal static class SearchIndexDefinitionFactory
     {
         foreach (var prop in type.GetProperties(BindingFlags.Instance | BindingFlags.Public))
         {
-            var fieldName = useCamelCase ? prop.Name.ToLowerCamelCase() : prop.Name;
+            var fieldName = BsonElementNameResolver.GetElementName(type, prop, useCamelCase); // 与驱动序列化一致: 遵循 [BsonElement]、Id→_id 与命名约定
             var fullPath = string.IsNullOrEmpty(parentPath) ? fieldName : $"{parentPath}.{fieldName}";
             var filterAttr = prop.GetCustomAttribute<VectorFilterFieldAttribute>(false);
             if (filterAttr is not null && filterAttr.IndexName == indexName)

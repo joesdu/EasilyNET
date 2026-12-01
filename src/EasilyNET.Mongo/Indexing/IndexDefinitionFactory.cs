@@ -1,3 +1,4 @@
+using EasilyNET.Mongo.Helpers;
 using System.Reflection;
 using EasilyNET.Core.Misc;
 using EasilyNET.Mongo.Core.Attributes;
@@ -18,7 +19,7 @@ internal static class IndexDefinitionFactory
     internal static List<IndexDefinition> GenerateRequiredIndexes(Type type, string collectionName, bool useCamelCase, bool isTimeSeries, HashSet<string>? timeSeriesFields = null)
     {
         var requiredIndexes = new List<IndexDefinition>();
-        var allIndexFields = new List<(string Path, MongoIndexAttribute Attr, Type DeclaringType)>();
+        var allIndexFields = new List<(string Path, MongoIndexAttribute Attr, Type PropertyType)>();
         var allTextFields = new List<string>();
         var allWildcardFields = new List<(string Path, MongoIndexAttribute Attr)>();
         // 收集所有索引字段
@@ -26,9 +27,9 @@ internal static class IndexDefinitionFactory
         // 验证文本索引
         IndexFieldCollector.ValidateTextIndexes(allIndexFields, allTextFields);
         // 生成单字段索引
-        foreach (var (path, attr, declaringType) in allIndexFields.Where(x => x.Attr.Type != EIndexType.Text))
+        foreach (var (path, attr, propertyType) in allIndexFields.Where(x => x.Attr.Type != EIndexType.Text))
         {
-            var indexDef = CreateSingleFieldIndex(path, attr, declaringType, collectionName, isTimeSeries);
+            var indexDef = CreateSingleFieldIndex(path, attr, propertyType, collectionName, isTimeSeries);
             requiredIndexes.Add(indexDef);
         }
         // 生成通配符索引
@@ -52,7 +53,7 @@ internal static class IndexDefinitionFactory
     /// <summary>
     /// 创建单字段索引定义
     /// </summary>
-    private static IndexDefinition CreateSingleFieldIndex(string path, MongoIndexAttribute attr, Type declaringType, string collectionName, bool isTimeSeries = false)
+    private static IndexDefinition CreateSingleFieldIndex(string path, MongoIndexAttribute attr, Type fieldType, string collectionName, bool isTimeSeries = false)
     {
         var indexName = attr.Name ?? GenerateIndexName(collectionName, path, attr.Type.ToString());
         if (indexName.Length > 127)
@@ -60,9 +61,11 @@ internal static class IndexDefinitionFactory
             indexName = TruncateIndexName(indexName, 127);
         }
         // TTL 索引类型验证
-        if (attr.ExpireAfterSeconds.HasValue)
+        int? ttlSeconds = attr.ExpireAfterSeconds >= 0 ? attr.ExpireAfterSeconds : null;
+        if (ttlSeconds.HasValue)
         {
-            var propertyType = IndexFieldCollector.GetNestedPropertyType(declaringType, path);
+            // 直接使用收集阶段记录的属性类型。旧实现按驼峰化后的完整路径在声明类型上区分大小写地查找属性,默认驼峰约定下总是找不到而抛异常
+            var propertyType = Nullable.GetUnderlyingType(fieldType) ?? fieldType;
             if (propertyType == null || (propertyType != typeof(DateTime) && propertyType != typeof(DateTime?) && propertyType != typeof(BsonDateTime)))
             {
                 throw new InvalidOperationException($"TTL 索引字段 '{path}' 必须为 DateTime、DateTime? 或 BsonDateTime 类型。当前类型: {propertyType?.Name ?? "未知"}");
@@ -77,7 +80,7 @@ internal static class IndexDefinitionFactory
             EIndexType.Hashed      => new(path, "hashed"),
             EIndexType.Multikey    => new(path, 1),                           // Multikey 自动识别
             EIndexType.Text        => new(path, "text"),                      // Text 索引
-            EIndexType.Wildcard    => new BsonDocument($"{path}.$**", "$**"), // Wildcard 索引
+            EIndexType.Wildcard    => new BsonDocument($"{path}.$**", 1),     // Wildcard 索引(服务端以 1 返回通配符键,保持一致以便比较)
             _                      => throw new NotSupportedException($"不支持的索引类型 {attr.Type}")
         };
         var indexDef = new IndexDefinition
@@ -86,7 +89,7 @@ internal static class IndexDefinitionFactory
             Keys = keys,
             Unique = attr.Unique,
             Sparse = ResolveSparse(attr.Sparse, isTimeSeries),
-            ExpireAfterSeconds = attr.ExpireAfterSeconds,
+            ExpireAfterSeconds = ttlSeconds,
             IndexType = attr.Type,
             OriginalPath = path
         };
@@ -108,7 +111,7 @@ internal static class IndexDefinitionFactory
         var indexDef = new IndexDefinition
         {
             Name = indexName,
-            Keys = new(wildcardPath, "$**"),
+            Keys = new(wildcardPath, 1), // 服务端 listIndexes 返回 {"path.$**": 1};CreateIndexAsync 按 IndexType 构建,不依赖此值
             Unique = attr.Unique,
             Sparse = ResolveSparse(attr.Sparse, isTimeSeries),
             IndexType = EIndexType.Wildcard,
@@ -121,7 +124,7 @@ internal static class IndexDefinitionFactory
     /// <summary>
     /// 创建文本索引定义
     /// </summary>
-    private static IndexDefinition CreateTextIndex(List<string> textFields, List<(string Path, MongoIndexAttribute Attr, Type DeclaringType)> allIndexFields, string collectionName, bool isTimeSeries = false)
+    private static IndexDefinition CreateTextIndex(List<string> textFields, List<(string Path, MongoIndexAttribute Attr, Type PropertyType)> allIndexFields, string collectionName, bool isTimeSeries = false)
     {
         var textIndexName = $"{collectionName}_" + string.Join("_", textFields) + "_Text";
         if (textIndexName.Length > 127)
@@ -173,23 +176,18 @@ internal static class IndexDefinitionFactory
     /// </summary>
     private static IndexDefinition CreateCompoundIndex(MongoCompoundIndexAttribute compoundAttr, Type type, string collectionName, bool useCamelCase, bool isTimeSeries = false)
     {
-        var fields = compoundAttr.Fields.Select(f => useCamelCase ? f.ToLowerCamelCase() : f).ToArray();
+        // 字段按属性路径解析为实际的 BSON 字段路径(支持 "Address.City" 形式与 [BsonElement]),无法解析的段视为已是 BSON 字段名
+        var fields = compoundAttr.Fields.Select(f => BsonElementNameResolver.ResolvePath(type, f, useCamelCase)).ToArray();
         var indexName = compoundAttr.Name ?? $"{collectionName}_{string.Join("_", fields)}";
         if (indexName.Length > 127)
         {
             indexName = TruncateIndexName(indexName, 127);
         }
         // TTL 索引类型验证
-        if (compoundAttr.ExpireAfterSeconds.HasValue)
+        if (compoundAttr.ExpireAfterSeconds >= 0)
         {
-            foreach (var field in compoundAttr.Fields)
-            {
-                var propertyType = IndexFieldCollector.GetNestedPropertyType(type, field);
-                if (propertyType == null || (propertyType != typeof(DateTime) && propertyType != typeof(DateTime?) && propertyType != typeof(BsonDateTime)))
-                {
-                    throw new InvalidOperationException($"复合索引 '{indexName}' 的 TTL 字段 '{field}' 必须为 DateTime、DateTime? 或 BsonDateTime 类型。当前类型: {propertyType?.Name ?? "未知"}");
-                }
-            }
+            // MongoDB 会忽略复合索引上的 expireAfterSeconds,文档永远不会过期;与其静默失效不如明确报错
+            throw new InvalidOperationException($"复合索引 '{indexName}' 不支持 TTL: MongoDB 仅支持单字段 TTL 索引,请改用 [MongoIndex(..., ExpireAfterSeconds = N)] 标注在单个 DateTime 字段上。");
         }
         var keys = new BsonDocument();
         for (var i = 0; i < fields.Length; i++)
@@ -213,7 +211,7 @@ internal static class IndexDefinitionFactory
             Keys = keys,
             Unique = compoundAttr.Unique,
             Sparse = ResolveSparse(compoundAttr.Sparse, isTimeSeries),
-            ExpireAfterSeconds = compoundAttr.ExpireAfterSeconds,
+            ExpireAfterSeconds = null,
             IndexType = EIndexType.Ascending, // 复合索引使用默认类型
             OriginalPath = string.Join(",", fields)
         };
