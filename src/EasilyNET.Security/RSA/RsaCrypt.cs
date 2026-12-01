@@ -132,21 +132,21 @@ public static class RsaCrypt
         var rsaPadding = GetEncryptionPadding(padding);
         // Calculate buffer size based on padding type
         var bufferSize = GetEncryptionBufferSize(rsaProvider.KeySize, padding);
-        var buffer = bufferSize <= 256 ? stackalloc byte[bufferSize] : new byte[bufferSize];
-        using MemoryStream ms = new(content.ToArray()), os = new();
-        while (true)
+        if (bufferSize <= 0)
         {
-            //分段加密
-            var readSize = ms.Read(buffer);
-            if (readSize <= 0)
-            {
-                break;
-            }
-            var temp = buffer[..readSize].ToArray();
-            var encryptedBytes = rsaProvider.Encrypt(temp, rsaPadding);
-            os.Write(encryptedBytes, 0, encryptedBytes.Length);
+            throw new ArgumentException($"密钥长度 {rsaProvider.KeySize} 位过短,无法配合填充模式 {padding} 使用.", nameof(xmlPublicKey));
         }
-        secret = os.ToArray(); //转化为字节流方便传输
+        // 分段加密: 每段明文输出固定为模长字节,直接写入预分配的结果数组
+        var blockSize = (rsaProvider.KeySize + 7) >> 3;
+        var blockCount = ((content.Length - 1) / bufferSize) + 1;
+        var result = new byte[checked(blockCount * blockSize)];
+        var written = 0;
+        for (var offset = 0; offset < content.Length; offset += bufferSize)
+        {
+            var chunk = content.Slice(offset, Math.Min(bufferSize, content.Length - offset));
+            written += rsaProvider.Encrypt(chunk, result.AsSpan(written), rsaPadding);
+        }
+        secret = written == result.Length ? result : result[..written]; //转化为字节流方便传输
     }
 
     /// <summary>
@@ -178,22 +178,26 @@ public static class RsaCrypt
         ArgumentException.ThrowIfNullOrWhiteSpace(xmlPrivateKey);
         using var rsaProvider = RSA.Create();
         rsaProvider.FromXmlString(xmlPrivateKey);
-        var bufferSize = rsaProvider.KeySize >> 3;
-        var buffer = bufferSize <= 256 ? stackalloc byte[bufferSize] : new byte[bufferSize];
+        var blockSize = (rsaProvider.KeySize + 7) >> 3;
         var rsaPadding = GetEncryptionPadding(padding);
-        using MemoryStream ms = new(secret.ToArray()), os = new();
-        while (true)
+        // 每个密文块解密后的明文不会超过模长,据此预分配缓冲区
+        var blockCount = ((secret.Length - 1) / blockSize) + 1;
+        var result = new byte[checked(blockCount * blockSize)];
+        var written = 0;
+        try
         {
-            var readSize = ms.Read(buffer);
-            if (readSize <= 0)
+            for (var offset = 0; offset < secret.Length; offset += blockSize)
             {
-                break;
+                var chunk = secret.Slice(offset, Math.Min(blockSize, secret.Length - offset));
+                written += rsaProvider.Decrypt(chunk, result.AsSpan(written), rsaPadding);
             }
-            var temp = buffer[..readSize].ToArray();
-            var rawBytes = rsaProvider.Decrypt(temp, rsaPadding);
-            os.Write(rawBytes, 0, rawBytes.Length);
+            context = result[..written];
         }
-        context = os.ToArray();
+        finally
+        {
+            // 缓冲区中残留明文,用完即清
+            CryptographicOperations.ZeroMemory(result);
+        }
     }
 
     /// <summary>

@@ -11,6 +11,7 @@ using EasilyNET.RabbitBus.Metrics;
 using EasilyNET.RabbitBus.Services;
 using EasilyNET.RabbitBus.Stores;
 using EasilyNET.RabbitBus.Core.Abstraction;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Polly;
@@ -58,6 +59,15 @@ public static class RabbitServiceExtension
             services.RabbitPersistentConnection(o =>
             {
                 o.ConnectionString = config.ConnectionString;
+                o.ConnectionFactoryConfigurator = config.ConnectionFactoryConfigurator;
+                o.AmqpTcpEndpoints = config.AmqpTcpEndpoints;
+                o.ReconnectIntervalSeconds = config.ReconnectIntervalSeconds;
+                o.RetryIntervalSeconds = config.RetryIntervalSeconds;
+                o.ConsumerChannelLimit = config.ConsumerChannelLimit;
+                o.HandlerMaxDegreeOfParallelism = config.HandlerMaxDegreeOfParallelism;
+                o.RetryQueueMaxSize = config.RetryQueueMaxSize;
+                o.RetryQueueMaxMemoryRatio = config.RetryQueueMaxMemoryRatio;
+                o.RetryQueueAvgEntryBytes = config.RetryQueueAvgEntryBytes;
                 o.Host = config.Host;
                 o.UserName = config.UserName;
                 o.PassWord = config.PassWord;
@@ -91,7 +101,8 @@ public static class RabbitServiceExtension
                 sp.GetRequiredService<IDeadLetterStore>(),
                 sp.GetRequiredService<IOptionsMonitor<RabbitConfig>>()));
             services.AddSingleton<ConsumerManager>();
-            services.AddSingleton<IDeadLetterStore, InMemoryDeadLetterStore>();
+            // TryAdd: 不覆盖调用方在 AddRabbitBus 之前注册的自定义死信存储
+            services.TryAddSingleton<IDeadLetterStore, InMemoryDeadLetterStore>();
             services.AddSingleton<IBus, EventBus>();
             services.AddHostedService<SubscribeService>();
             services.AddHostedService<MessageConfirmService>();
@@ -161,6 +172,12 @@ public static class RabbitServiceExtension
                 const double HeartbeatIntervalSeconds = 10d;
                 factory.RequestedHeartbeat = TimeSpan.FromSeconds(HeartbeatIntervalSeconds);
                 factory.ContinuationTimeout = TimeSpan.FromSeconds(HeartbeatIntervalSeconds * 2);
+                if (config.ConnectionFactoryConfigurator is { } configure)
+                {
+                    // 最后应用用户的 WithConnection 委托,使 Ssl、心跳、认证机制等显式设置生效(并可覆盖上面的默认值)
+                    configure(factory);
+                    factory.ClientProvidedName ??= config.ApplicationName;
+                }
                 return factory;
             });
 

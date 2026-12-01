@@ -406,10 +406,11 @@ public static class IEnumerableExtensions
         {
             if (first is ICollection<TFirst> collection)
             {
-                return collection.ForeachAsync(action, collection.Count, cancellationToken);
+                // 空集合时并行度为 0 会使 ParallelOptions 抛 ArgumentOutOfRangeException
+                return collection.Count == 0 ? Task.CompletedTask : collection.ForeachAsync(action, collection.Count, cancellationToken);
             }
             var list = first.AsNotNull().ToList();
-            return list.ForeachAsync(action, list.Count, cancellationToken);
+            return list.Count == 0 ? Task.CompletedTask : list.ForeachAsync(action, list.Count, cancellationToken);
         }
 
         /// <summary>
@@ -502,10 +503,10 @@ public static class IEnumerableExtensions
         {
             if (first is ICollection<TFirst> collection)
             {
-                return collection.ForAsync(selector, collection.Count, cancellationToken);
+                return collection.Count == 0 ? Task.CompletedTask : collection.ForAsync(selector, collection.Count, cancellationToken);
             }
             var list = first.AsNotNull().ToList();
-            return list.ForAsync(selector, list.Count, cancellationToken);
+            return list.Count == 0 ? Task.CompletedTask : list.ForAsync(selector, list.Count, cancellationToken);
         }
 
         /// <summary>
@@ -698,13 +699,23 @@ public static class IEnumerableExtensions
                 return string.Empty;
             }
             var sb = new StringBuilder();
+            var isFirst = true;
             foreach (var item in first)
             {
-                if (sb.Length > 0)
+                // 用标志而非 sb.Length 判断: 首个元素渲染为空且 left/right 为空时,旧实现会漏掉分隔符
+                if (!isFirst)
                 {
                     sb.Append(separator);
                 }
-                sb.Append(left).Append(item).Append(right);
+                isFirst = false;
+                var text = item?.ToString() ?? string.Empty;
+                // 转义结束引号(SQL 标准做法是重复引号),防止 "x') OR 1=1 --" 之类的值突破引号造成注入。
+                // 注意: 这只是兜底,构造 SQL 仍应优先使用参数化查询
+                if (right.Length > 0 && text.Contains(right, StringComparison.Ordinal))
+                {
+                    text = text.Replace(right, right + right, StringComparison.Ordinal);
+                }
+                sb.Append(left).Append(text).Append(right);
             }
             return sb.ToString();
         }

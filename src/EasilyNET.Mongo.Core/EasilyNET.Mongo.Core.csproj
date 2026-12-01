@@ -17,4 +17,9 @@
         <PackageReference Include="MongoDB.Analyzer" />
         <PackageReference Include="MongoDB.Driver" />
     </ItemGroup>
+    <!-- 仅 Debug 向单元测试开放 internal: Release 构建启用强名称签名,而测试程序集未签名 -->
+    <ItemGroup Condition="'$(Configuration)' == 'Debug'">
+        <InternalsVisibleTo Include="EasilyNET.Test.Unit" />
+    </ItemGroup>
+
 </Project>

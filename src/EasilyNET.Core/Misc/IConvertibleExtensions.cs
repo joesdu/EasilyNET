@@ -68,6 +68,14 @@ public static class IConvertibleExtensions
             {
                 return (T)value;
             }
+            // 枚举必须先于数字分支判断: Type.GetTypeCode 对枚举返回其基础类型的 TypeCode,
+            // 否则枚举目标会落入数字分支并抛 InvalidCastException
+            if (targetType.IsEnum)
+            {
+                return value is string name
+                           ? (T)Enum.Parse(targetType, name)
+                           : (T)Enum.ToObject(targetType, Convert.ChangeType(value, Enum.GetUnderlyingType(targetType), CultureInfo.InvariantCulture));
+            }
             // 优化数字类型转换
             if (targetType.IsNumeric())
             {

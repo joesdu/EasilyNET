@@ -29,9 +29,10 @@ public class MongoIndexAttribute(EIndexType type) : Attribute
     public bool Sparse { get; set; }
 
     /// <summary>
-    /// TTL索引的过期秒数（仅对TTL索引有效）
+    /// TTL索引的过期秒数（仅对TTL索引有效）。小于 0 表示不是 TTL 索引(默认 -1)。
+    /// <para>可空类型不能作为特性参数,旧的 <c>int?</c> 声明导致 <c>ExpireAfterSeconds = 3600</c> 无法编译(CS0655)。</para>
     /// </summary>
-    public int? ExpireAfterSeconds { get; set; }
+    public int ExpireAfterSeconds { get; set; } = -1;
 
     /// <summary>
     /// 排序规则（Collation，json字符串）

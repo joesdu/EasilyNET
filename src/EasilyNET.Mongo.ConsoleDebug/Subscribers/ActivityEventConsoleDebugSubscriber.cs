@@ -59,8 +59,13 @@ public sealed class ActivityEventConsoleDebugSubscriber : IEventSubscriber
 
     private readonly ConsoleDebugInstrumentationOptions _options;
 
+    private static readonly JsonWriterSettings ShellJson = new() { Indent = true, OutputMode = JsonOutputMode.Shell };
+
     private readonly ConcurrentDictionary<int, CommandContext> _requestContexts = new();
     private readonly ReflectionEventSubscriber _subscriber;
+
+    // 跟踪项数量。ConcurrentDictionary.Count 会获取所有分段锁,不适合在每条命令上调用
+    private int _trackedCount;
 
     /// <summary>
     ///     <para xml:lang="en">Initialize a new instance of the <see cref="ActivityEventConsoleDebugSubscriber" /> class.</para>
@@ -119,7 +124,7 @@ public sealed class ActivityEventConsoleDebugSubscriber : IEventSubscriber
     /// </summary>
     private void CleanupStaleRequests()
     {
-        if (_requestContexts.Count <= MaxTrackedRequests)
+        if (Volatile.Read(ref _trackedCount) <= MaxTrackedRequests)
         {
             return;
         }
@@ -129,8 +134,26 @@ public sealed class ActivityEventConsoleDebugSubscriber : IEventSubscriber
         {
             if (currentTimestamp - kvp.Value.StartTime > staleThresholdTicks)
             {
-                _requestContexts.TryRemove(kvp.Key, out _);
+                if (_requestContexts.TryRemove(kvp.Key, out _))
+                {
+                    Interlocked.Decrement(ref _trackedCount);
+                }
             }
+        }
+    }
+
+    /// <summary>
+    /// 渲染运行在驱动的命令完成回调中: 任何渲染异常都不能传播回驱动,否则可能影响命令本身
+    /// </summary>
+    private static void SafeWriteStatus(CommandContext context, int requestId, bool success)
+    {
+        try
+        {
+            WriteStatus(context, requestId, success);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[EasilyNET.Mongo.ConsoleDebug] Failed to render command {requestId}: {ex.Message}");
         }
     }
 
@@ -224,38 +247,47 @@ public sealed class ActivityEventConsoleDebugSubscriber : IEventSubscriber
     {
         // 清理过期请求
         CleanupStaleRequests();
-        if (@event.Command.Elements.All(c => c.Name != @event.CommandName))
+        // 先做廉价的命令名过滤,再取集合名: hello/ping/getMore 等高频命令不再走 LINQ 查找、字符串转换与跟踪项分配。
+        // 被过滤的命令也不再登记跟踪项(完成事件里查不到即直接返回,行为不变)
+        if (!_options.Enable || !CommonExtensions.CommandsWithCollectionNameAsValue.Contains(@event.CommandName) ||
+            !@event.Command.TryGetValue(@event.CommandName, out var collValue))
         {
             return;
         }
-        var collName = @event.Command.Elements.First(c => c.Name == @event.CommandName).Value.ToString() ?? "N/A";
+        var collName = collValue.IsString ? collValue.AsString : collValue.ToString() ?? "N/A";
         if (ShouldFilterCommand(@event.CommandName, collName))
         {
-            // 即使被过滤，也需要记录集合名称以便后续事件使用
-            _requestContexts.TryAdd(@event.RequestId, new(Stopwatch.GetTimestamp(),
-                string.Empty,
-                string.Empty,
-                collName));
             return;
         }
-        var endpoint = @event.ConnectionId?.ServerId?.EndPoint as DnsEndPoint;
-        var infoJson = $$"""
-                         {
-                           "RequestId": {{@event.RequestId}},
-                           "Timestamp": "{{@event.Timestamp}}",
-                           "Method": "{{@event.CommandName}}",
-                           "Database": "{{@event.DatabaseNamespace?.DatabaseName}}",
-                           "Collection": "{{collName}}",
-                           "ClusterId": {{@event.ConnectionId?.ServerId?.ClusterId.Value}},
-                           "Host": "{{endpoint?.Host ?? "N/A"}}",
-                           "Port": {{endpoint?.Port}}
-                         }
-                         """;
-        var commandJson = @event.Command.ToJson(new() { Indent = true, OutputMode = JsonOutputMode.Shell });
-        _requestContexts.TryAdd(@event.RequestId, new(Stopwatch.GetTimestamp(),
-            infoJson,
-            commandJson,
-            collName));
+        if (_options.ExcludeGridFSChunks && @event.CommandName == "insert" && collName.EndsWith(".chunks", StringComparison.OrdinalIgnoreCase))
+        {
+            // GridFS 数据块是 255KB 的二进制负载,序列化成 Base64 再渲染到控制台代价很高且没有可读性
+            return;
+        }
+        // 用 BsonDocument 生成 JSON,保证始终合法: 旧实现字符串插值,IP 地址形式的主机(IPEndPoint)或缺失的 ConnectionId
+        // 会产生 "Port": 这样的非法 JSON,渲染时在驱动的命令完成回调里抛异常;集合名中的引号也未转义
+        var (host, port) = @event.ConnectionId?.ServerId?.EndPoint switch
+        {
+            DnsEndPoint dns => (dns.Host, (BsonValue)dns.Port),
+            IPEndPoint ip   => (ip.Address.ToString(), ip.Port),
+            _               => ("N/A", BsonNull.Value)
+        };
+        var infoJson = new BsonDocument
+        {
+            { "RequestId", @event.RequestId },
+            { "Timestamp", @event.Timestamp.ToString("O") },
+            { "Method", @event.CommandName },
+            { "Database", @event.DatabaseNamespace?.DatabaseName ?? "N/A" },
+            { "Collection", collName },
+            { "ClusterId", @event.ConnectionId?.ServerId?.ClusterId.Value is { } clusterId ? clusterId : BsonNull.Value },
+            { "Host", host },
+            { "Port", port }
+        }.ToJson(new() { Indent = true, OutputMode = JsonOutputMode.RelaxedExtendedJson });
+        var commandJson = CappedJson.ToJson(@event.Command, ShellJson, _options.MaxCommandTextLength);
+        if (_requestContexts.TryAdd(@event.RequestId, new(Stopwatch.GetTimestamp(), infoJson, commandJson, collName)))
+        {
+            Interlocked.Increment(ref _trackedCount);
+        }
     }
 
     [SuppressMessage("CodeQuality", "IDE0051:删除未使用的私有成员", Justification = "<挂起>")]
@@ -265,6 +297,7 @@ public sealed class ActivityEventConsoleDebugSubscriber : IEventSubscriber
         {
             return;
         }
+        Interlocked.Decrement(ref _trackedCount);
 
         // 检查是否有有效的命令数据（未被过滤的请求）
         if (string.IsNullOrEmpty(context.CommandJson))
@@ -275,7 +308,7 @@ public sealed class ActivityEventConsoleDebugSubscriber : IEventSubscriber
         {
             return;
         }
-        WriteStatus(context, @event.RequestId, true);
+        SafeWriteStatus(context, @event.RequestId, true);
     }
 
     [SuppressMessage("CodeQuality", "IDE0051:删除未使用的私有成员", Justification = "<挂起>")]
@@ -285,6 +318,7 @@ public sealed class ActivityEventConsoleDebugSubscriber : IEventSubscriber
         {
             return;
         }
+        Interlocked.Decrement(ref _trackedCount);
 
         // 检查是否有有效的命令数据（未被过滤的请求）
         if (string.IsNullOrEmpty(context.CommandJson))
@@ -295,6 +329,6 @@ public sealed class ActivityEventConsoleDebugSubscriber : IEventSubscriber
         {
             return;
         }
-        WriteStatus(context, @event.RequestId, false);
+        SafeWriteStatus(context, @event.RequestId, false);
     }
 }

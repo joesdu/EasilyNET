@@ -81,14 +81,40 @@ public sealed class ConfigureServicesContext(IServiceCollection services, IConfi
     internal static IConfiguration ExtractConfiguration(IServiceCollection services)
     {
         // Try to find IConfiguration already registered as a singleton instance
-        var descriptor = services.FirstOrDefault(d => d.ServiceType == typeof(IConfiguration));
+        // 与容器语义一致: 同一服务类型以最后一次注册为准
+        var descriptor = services.LastOrDefault(d => d.ServiceType == typeof(IConfiguration) && !d.IsKeyedService);
         if (descriptor?.ImplementationInstance is IConfiguration config)
         {
             return config;
         }
-        // Fallback: build a minimal temporary provider (only happens if IConfiguration is registered via factory)
-        using var tempProvider = services.BuildServiceProvider();
+        // 通用主机(HostBuilder/WebApplicationBuilder)以工厂方式注册 IConfiguration: services.AddSingleton(_ => configuration).
+        // 该工厂不依赖 IServiceProvider,直接调用即可拿到真实实例,无需构建临时容器.
+        if (descriptor?.ImplementationFactory is { } factory)
+        {
+            try
+            {
+                if (factory(EmptyServiceProvider.Instance) is IConfiguration fromFactory)
+                {
+                    return fromFactory;
+                }
+            }
+            catch (Exception)
+            {
+                // 工厂确实依赖其他服务时会失败,继续走下面的临时容器回退路径
+            }
+        }
+        // Fallback: build a temporary provider.
+        // 注意: 不能释放该临时容器 —— 容器会连带释放由它创建的 IConfiguration(例如 ConfigurationManager),
+        // 导致配置源被 Dispose,reloadOnChange / IOptionsMonitor 热更新静默失效.
+        var tempProvider = services.BuildServiceProvider();
         return tempProvider.GetRequiredService<IConfiguration>();
+    }
+
+    private sealed class EmptyServiceProvider : IServiceProvider
+    {
+        internal static readonly EmptyServiceProvider Instance = new();
+
+        public object? GetService(Type serviceType) => null;
     }
 
     /// <summary>

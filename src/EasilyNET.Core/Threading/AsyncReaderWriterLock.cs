@@ -531,7 +531,7 @@ public sealed class AsyncReaderWriterLock : IDisposable
                 var observed = Interlocked.CompareExchange(ref _state, next, current);
                 if (observed == current)
                 {
-                    waiter.CancellationRegistration.Dispose();
+                    waiter.CancellationRegistration.Unregister(); // 持有 _sync 时不能用 Dispose(): 它会等待正在执行的取消回调,而回调需要 _sync,会死锁
                     return new(new ReadRelease(this));
                 }
                 current = observed;
@@ -567,16 +567,28 @@ public sealed class AsyncReaderWriterLock : IDisposable
                 return new(waiter.Tcs.Task);
             }
 
-            // Double-check: re-attempt fast path under lock.
-            if (Interlocked.CompareExchange(ref _state, WriterHeldBit, 0) == 0)
+            // Double-check under lock, and set WriterWaitingBit in the SAME CAS that observed the state.
+            // 读者的释放是无锁的: 若"抢占失败"与"置等待位"分两步,最后一个读者可能恰好在两步之间释放,
+            // 它看不到等待位就不会移交,写者入队后将无人唤醒(永久死锁)。
+            // 用同一个 CAS 置位后: 若当时仍有读者,其后的递减必然能看到等待位并执行移交。
+            while (true)
             {
-                waiter.CancellationRegistration.Dispose();
-                return new(new WriteRelease(this));
+                var current = Volatile.Read(ref _state);
+                if (current == 0)
+                {
+                    if (Interlocked.CompareExchange(ref _state, WriterHeldBit, 0) == 0)
+                    {
+                        waiter.CancellationRegistration.Unregister(); // 同上: 持锁时只注销,不等待回调
+                        return new(new WriteRelease(this));
+                    }
+                    continue;
+                }
+                // This is idempotent; multiple writers all set the same bit.
+                if (Interlocked.CompareExchange(ref _state, current | WriterWaitingBit, current) == current)
+                {
+                    break;
+                }
             }
-
-            // Set WriterWaitingBit so the reader fast path starts blocking.
-            // This is idempotent; multiple writers all set the same bit.
-            SetWriterWaitingBit();
             waiter.Node = _writeWaiters.AddLast(waiter);
             _writeWaiterCount++;
         }
@@ -681,22 +693,59 @@ public sealed class AsyncReaderWriterLock : IDisposable
             {
                 return;
             }
-            var canceledCount = 0;
-            foreach (var r in readersToWake)
-            {
-                r.CancellationRegistration.Dispose();
-                if (!r.Tcs.TrySetResult(new(this)))
-                {
-                    canceledCount++;
-                }
-            }
-            if (canceledCount > 0)
-            {
-                // Subtract readers that were already canceled (their slots were never actually used).
-                Interlocked.Add(ref _state, -canceledCount);
-            }
+            WakeReaders(readersToWake);
             return;
         }
+    }
+
+    /// <summary>
+    /// Completes readers whose slots were already added to <c>_state</c>. Must be called outside <c>_sync</c>.
+    /// </summary>
+    private void WakeReaders(List<ReadWaiter> readersToWake)
+    {
+        var canceledCount = 0;
+        foreach (var r in readersToWake)
+        {
+            r.CancellationRegistration.Dispose();
+            if (!r.Tcs.TrySetResult(new(this)))
+            {
+                canceledCount++;
+            }
+        }
+        if (canceledCount == 0)
+        {
+            return;
+        }
+        // Subtract readers that were already canceled (their slots were never actually used).
+        // 归还这些"幽灵"读者名额后,若读者数归零且期间已有写者排队,必须由这里完成移交:
+        // 此时没有任何真实读者会再触发 ReleaseReadInternal,否则写者及其后的所有请求都会挂起。
+        var state = Interlocked.Add(ref _state, -canceledCount);
+        if ((state & ReaderCountMask) == 0 && (state & WriterWaitingBit) != 0)
+        {
+            HandOffToWriter();
+        }
+    }
+
+    /// <summary>
+    /// Removes all queued readers. Caller must hold <c>_sync</c>.
+    /// </summary>
+    private List<ReadWaiter>? DrainReadWaitersLocked()
+    {
+        if (_readWaiters.Count == 0)
+        {
+            return null;
+        }
+        var readers = new List<ReadWaiter>(_readWaiters.Count);
+        // Null out each waiter's Node so concurrent TryCancel callbacks skip the Remove() call safely.
+        while (_readWaiters.Count > 0)
+        {
+            var waiter = _readWaiters.First!.Value;
+            _readWaiters.RemoveFirst();
+            waiter.Node = null;
+            readers.Add(waiter);
+        }
+        _readWaiterCount = 0;
+        return readers;
     }
 
     /// <summary>
@@ -705,37 +754,45 @@ public sealed class AsyncReaderWriterLock : IDisposable
     /// </summary>
     private void HandOffToWriter()
     {
-        while (true)
+        WriteWaiter? nextWriter;
+        lock (_sync)
         {
-            WriteWaiter? nextWriter;
-            lock (_sync)
+            if (_disposed)
             {
-                if (_disposed)
-                {
-                    Volatile.Write(ref _state, 0);
-                    return;
-                }
-                if (_writeWaiters.Count == 0)
-                {
-                    // All writers canceled between last-reader-exit and now.
-                    ClearWriterWaitingBit();
-                    return;
-                }
-                nextWriter = _writeWaiters.First!.Value;
-                _writeWaiters.RemoveFirst();
-                nextWriter.Node = null;
-                _writeWaiterCount--;
-
-                // Transition: readers=0, WriterWaitingBit stays if more writers remain.
-                Volatile.Write(ref _state, WriterHeldBit | (_writeWaiters.Count > 0 ? WriterWaitingBit : 0));
+                Volatile.Write(ref _state, 0);
+                return;
             }
-            nextWriter.CancellationRegistration.Dispose();
-            if (nextWriter.Tcs.TrySetResult(new(this)))
+            if (_writeWaiters.Count == 0)
+            {
+                // All writers canceled between last-reader-exit and now.
+                ClearWriterWaitingBit();
+                return;
+            }
+            // 调用方是在锁外观察到"读者归零 + 有写者等待"的,进入锁之前状态可能已变化
+            // (原写者取消 -> 新读者经快速路径进入 -> 新写者入队)。必须在锁内重新校验锁确实空闲,
+            // 否则下面的无条件写入会让写者与在场读者同时持有锁。
+            // 仍有持有者时直接返回即可: 等待位仍在,持有者释放时会再次触发移交。
+            var current = Volatile.Read(ref _state);
+            if ((current & (WriterHeldBit | ReaderCountMask)) != 0)
             {
                 return;
             }
-            // Selected writer was already canceled; try the next one.
+            nextWriter = _writeWaiters.First!.Value;
+            _writeWaiters.RemoveFirst();
+            nextWriter.Node = null;
+            _writeWaiterCount--;
+
+            // Transition: readers=0, WriterWaitingBit stays if more writers remain.
+            Volatile.Write(ref _state, WriterHeldBit | (_writeWaiters.Count > 0 ? WriterWaitingBit : 0));
         }
+        nextWriter.CancellationRegistration.Dispose();
+        if (nextWriter.Tcs.TrySetResult(new(this)))
+        {
+            return;
+        }
+        // 选中的写者在出队与唤醒之间已取消,但状态已标记为写锁被持有。
+        // 按"写锁释放"的统一逻辑选择继任者(下一个写者 / 唤醒读者 / 置空闲),否则 WriterHeldBit 将无主,所有后续请求挂起。
+        ReleaseWriteInternal();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -862,6 +919,7 @@ public sealed class AsyncReaderWriterLock : IDisposable
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void TryCancel()
         {
+            List<ReadWaiter>? readersToWake = null;
             lock (_owner._sync)
             {
                 // Only remove from queue if still enqueued; Node is set to null by
@@ -877,9 +935,24 @@ public sealed class AsyncReaderWriterLock : IDisposable
                     // sets the bit between our unlock and a deferred ClearWriterWaitingBit().
                     if (_owner._writeWaiters.Count == 0)
                     {
-                        _owner.ClearWriterWaitingBit();
+                        // 因等待位而排队的读者只会在"写锁释放"时被唤醒。若此刻没有写者持有锁(仅读者持有或空闲),
+                        // 最后一个等待的写者取消后必须在这里放行它们,否则它们会一直挂到下一次写锁释放(可能永远不会发生)。
+                        if ((Volatile.Read(ref _owner._state) & WriterHeldBit) == 0)
+                        {
+                            readersToWake = _owner.DrainReadWaitersLocked();
+                        }
+                        var granted = readersToWake?.Count ?? 0;
+                        int current;
+                        do
+                        {
+                            current = Volatile.Read(ref _owner._state);
+                        } while (Interlocked.CompareExchange(ref _owner._state, (current & ~WriterWaitingBit) + granted, current) != current);
                     }
                 }
+            }
+            if (readersToWake is not null)
+            {
+                _owner.WakeReaders(readersToWake);
             }
             CancellationRegistration.Dispose();
             // Always complete TCS so callers never hang — if the lock was already granted

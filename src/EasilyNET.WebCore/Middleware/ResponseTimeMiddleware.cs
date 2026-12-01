@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using Microsoft.AspNetCore.Http;
 
 // ReSharper disable ClassNeverInstantiated.Global
@@ -22,7 +23,8 @@ internal sealed class ResponseTimeMiddleware(RequestDelegate next)
         {
             var end = Stopwatch.GetTimestamp();
             var elapsedMilliseconds = Stopwatch.GetElapsedTime(start, end).TotalMilliseconds;
-            context.Response.Headers["X-Response-Time"] = $"{elapsedMilliseconds} ms";
+            // 固定区域性: 部分区域性的小数分隔符为非 ASCII 字符,写入响应头会被 Kestrel 拒绝
+            context.Response.Headers["X-Response-Time"] = string.Create(CultureInfo.InvariantCulture, $"{elapsedMilliseconds:0.####} ms");
             return Task.CompletedTask;
         });
         await next(context).ConfigureAwait(false);

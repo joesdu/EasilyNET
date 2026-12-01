@@ -59,6 +59,60 @@ public static class SerializersCollectionExtensions
         }
 
         /// <summary>
+        ///     <para xml:lang="en">
+        ///     Opt in to the legacy string format for <see cref="TimeOnly" /> (compatibility with data written by earlier versions of this library).
+        ///     Without this call the MongoDB driver's official <c>TimeOnlySerializer</c> (Int64 ticks) is used.
+        ///     </para>
+        ///     <para xml:lang="zh">
+        ///     显式启用 <see cref="TimeOnly" /> 的旧字符串格式(兼容本库早期版本写入的数据)。不调用时使用 MongoDB 驱动官方的 <c>TimeOnlySerializer</c>(Int64 Ticks)。
+        ///     </para>
+        /// </summary>
+        /// <param name="format">
+        ///     <para xml:lang="en">Legacy string format, default <c>HH:mm:ss.ffffff</c></para>
+        ///     <para xml:lang="zh">旧字符串格式,默认 <c>HH:mm:ss.ffffff</c></para>
+        /// </param>
+        /// <param name="writeOfficialFormat">
+        ///     <para xml:lang="en">Migration mode: read both formats but write the official Int64 ticks</para>
+        ///     <para xml:lang="zh">迁移模式: 两种格式都能读取,但写入官方 Int64 Ticks</para>
+        /// </param>
+        /// <remarks>
+        ///     <para xml:lang="en">Must be called before any MongoDB usage; a serializer can only be registered once per type.</para>
+        ///     <para xml:lang="zh">必须在使用 MongoDB 之前调用;同一类型只能注册一次序列化器。</para>
+        /// </remarks>
+        public IServiceCollection RegisterLegacyTimeOnlySerializer(string format = TimeOnlySerializerAsString.DefaultFormat, bool writeOfficialFormat = false)
+        {
+            BsonSerializer.RegisterSerializer(new TimeOnlySerializerAsString(format, writeOfficialFormat));
+            return services;
+        }
+
+        /// <summary>
+        ///     <para xml:lang="en">
+        ///     Opt in to the legacy string format for <see cref="DateOnly" /> (compatibility with data written by earlier versions of this library).
+        ///     Without this call the MongoDB driver's official <c>DateOnlySerializer</c> (BSON date, UTC midnight) is used.
+        ///     </para>
+        ///     <para xml:lang="zh">
+        ///     显式启用 <see cref="DateOnly" /> 的旧字符串格式(兼容本库早期版本写入的数据)。不调用时使用 MongoDB 驱动官方的 <c>DateOnlySerializer</c>(BSON 日期,UTC 零点)。
+        ///     </para>
+        /// </summary>
+        /// <param name="format">
+        ///     <para xml:lang="en">Legacy string format, default <c>yyyy-MM-dd</c></para>
+        ///     <para xml:lang="zh">旧字符串格式,默认 <c>yyyy-MM-dd</c></para>
+        /// </param>
+        /// <param name="writeOfficialFormat">
+        ///     <para xml:lang="en">Migration mode: read both formats but write the official BSON date</para>
+        ///     <para xml:lang="zh">迁移模式: 两种格式都能读取,但写入官方 BSON 日期</para>
+        /// </param>
+        /// <remarks>
+        ///     <para xml:lang="en">Must be called before any MongoDB usage; a serializer can only be registered once per type.</para>
+        ///     <para xml:lang="zh">必须在使用 MongoDB 之前调用;同一类型只能注册一次序列化器。</para>
+        /// </remarks>
+        public IServiceCollection RegisterLegacyDateOnlySerializer(string format = DateOnlySerializerAsString.DefaultFormat, bool writeOfficialFormat = false)
+        {
+            BsonSerializer.RegisterSerializer(new DateOnlySerializerAsString(format, writeOfficialFormat));
+            return services;
+        }
+
+        /// <summary>
         ///     <para xml:lang="en">Register dynamic type [<see langword="dynamic" /> | <see langword="object" />] serialization support</para>
         ///     <para xml:lang="zh">注册动态类型 [<see langword="dynamic" /> | <see langword="object" />] 序列化支持</para>
         ///     <remarks>
@@ -112,9 +166,9 @@ public static class SerializersCollectionExtensions
             {
                 return services;
             }
-            BsonSerializer.RegisterGenericSerializerDefinition(typeof(Dictionary<,>), typeof(EnumKeyDictionarySerializer<,>));
-            BsonSerializer.RegisterGenericSerializerDefinition(typeof(IDictionary<,>), typeof(EnumKeyIDictionarySerializer<,>));
-            BsonSerializer.RegisterGenericSerializerDefinition(typeof(IReadOnlyDictionary<,>), typeof(EnumKeyReadOnlyDictionarySerializer<,>));
+            // 使用序列化提供程序,只对"键为枚举"的字典生效。
+            // 旧实现直接注册开放泛型定义,会接管所有字典类型,导致 Dictionary<string, X> 等因违反 TKey : Enum 约束而无法序列化
+            BsonSerializer.RegisterSerializationProvider(new EnumKeyDictionarySerializationProvider());
             return services;
         }
     }

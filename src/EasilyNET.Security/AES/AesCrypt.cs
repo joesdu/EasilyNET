@@ -336,16 +336,21 @@ public static class AesCrypt
         try
         {
             // 写入 salt 和 IV
-            await output.WriteAsync(salt, cancellationToken);
-            await output.WriteAsync(iv, cancellationToken);
+            await output.WriteAsync(salt, cancellationToken).ConfigureAwait(false);
+            await output.WriteAsync(iv, cancellationToken).ConfigureAwait(false);
             using var aes = Aes.Create();
             aes.Key = key;
             aes.IV = iv;
             aes.Mode = CipherMode.CBC;
             aes.Padding = PaddingMode.PKCS7;
-            await using var cs = new CryptoStream(output, aes.CreateEncryptor(), CryptoStreamMode.Write);
-            await input.CopyToAsync(cs, cancellationToken);
-            await cs.FlushFinalBlockAsync(cancellationToken);
+            using var encryptor = aes.CreateEncryptor();
+            // leaveOpen: 调用方传入的流由调用方负责释放
+            var cs = new CryptoStream(output, encryptor, CryptoStreamMode.Write, true);
+            await using (cs.ConfigureAwait(false))
+            {
+                await input.CopyToAsync(cs, cancellationToken).ConfigureAwait(false);
+                await cs.FlushFinalBlockAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -377,11 +382,12 @@ public static class AesCrypt
         // 读取 salt 和 IV
         var salt = new byte[SaltLength];
         var iv = new byte[IvLength];
-        if (await input.ReadAsync(salt.AsMemory(0, SaltLength), cancellationToken) != SaltLength)
+        // ReadAsync 允许返回少于请求的字节数(网络流/管道等),必须循环读满
+        if (await input.ReadAtLeastAsync(salt, SaltLength, false, cancellationToken).ConfigureAwait(false) != SaltLength)
         {
             throw new CryptographicException("Failed to read salt from input stream: stream is too short.");
         }
-        if (await input.ReadAsync(iv.AsMemory(0, IvLength), cancellationToken) != IvLength)
+        if (await input.ReadAtLeastAsync(iv, IvLength, false, cancellationToken).ConfigureAwait(false) != IvLength)
         {
             throw new CryptographicException("Failed to read IV from input stream: stream is too short.");
         }
@@ -393,8 +399,13 @@ public static class AesCrypt
             aes.IV = iv;
             aes.Mode = CipherMode.CBC;
             aes.Padding = PaddingMode.PKCS7;
-            await using var cs = new CryptoStream(input, aes.CreateDecryptor(), CryptoStreamMode.Read);
-            await cs.CopyToAsync(output, cancellationToken);
+            using var decryptor = aes.CreateDecryptor();
+            // leaveOpen: 调用方传入的流由调用方负责释放
+            var cs = new CryptoStream(input, decryptor, CryptoStreamMode.Read, true);
+            await using (cs.ConfigureAwait(false))
+            {
+                await cs.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
+            }
         }
         catch (CryptographicException ex)
         {

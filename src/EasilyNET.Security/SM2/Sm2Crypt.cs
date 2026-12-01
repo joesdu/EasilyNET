@@ -85,12 +85,10 @@ public static class Sm2Crypt
         ArgumentNullException.ThrowIfNull(data);
         var sm2 = new SM2Engine(new SM3Digest(), Mode.C1C3C2);
         var ecParams = new ECPublicKeyParameters(x9.Curve.DecodePoint(publicKey), new(x9));
-        ICipherParameters cp = new ParametersWithRandom(ecParams);
-        if (userId is not null)
-        {
-            cp = new ParametersWithID(new ParametersWithRandom(ecParams), userId);
-        }
-        sm2.Init(true, cp);
+        // SM2 公钥加密不使用用户ID(用户ID仅参与签名的 Z 值计算),且 SM2Engine 不接受 ParametersWithID,
+        // 因此 userId 参数仅为兼容保留,不参与运算
+        _ = userId;
+        sm2.Init(true, new ParametersWithRandom(ecParams));
         data = sm2.ProcessBlock(data, 0, data.Length);
         if (model == Mode.C1C2C3)
         {
@@ -134,12 +132,9 @@ public static class Sm2Crypt
         var sm2 = new SM2Engine(new SM3Digest(), Mode.C1C3C2);
         // 使用正的符号位创建 BigInteger,1 表示正数
         var ecParams = new ECPrivateKeyParameters(new(1, privateKey), new(x9));
-        ICipherParameters cp = ecParams;
-        if (userId is not null)
-        {
-            cp = new ParametersWithID(ecParams, userId);
-        }
-        sm2.Init(false, cp);
+        // 同加密: userId 不参与 SM2 解密运算,仅为兼容保留
+        _ = userId;
+        sm2.Init(false, ecParams);
         return sm2.ProcessBlock(data, 0, data.Length);
     }
 

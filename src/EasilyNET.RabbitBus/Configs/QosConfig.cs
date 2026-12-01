@@ -23,4 +23,10 @@ public sealed class QosConfig
     ///     <para xml:lang="zh">QoS是否全局</para>
     /// </summary>
     public bool Global { get; set; }
+
+    /// <summary>
+    /// 是否被显式配置过(通过 WithEventQos)。未显式配置的事件级 QoS 回退到全局 QoS,
+    /// 否则其默认 PrefetchCount=1 会永远覆盖 WithConsumerSettings 设置的全局预取数
+    /// </summary>
+    internal bool IsConfigured { get; set; }
 }

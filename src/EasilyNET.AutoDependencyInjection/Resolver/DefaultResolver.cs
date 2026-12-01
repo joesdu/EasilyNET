@@ -51,7 +51,7 @@ internal sealed class DefaultResolver(IServiceProvider provider, ServiceRegistry
         var cache = GetOrCreateCtorCache(implType);
         var ctor = SelectBestConstructor(cache, parameters, implType);
         var args = BuildArguments(cache.GetParameterInfos(ctor), parameters);
-        return ctor.Invoke(args);
+        return ctor.Invoke(BindingFlags.DoNotWrapExceptions, null, args, null);
     }
 
     /// <inheritdoc />
@@ -78,7 +78,7 @@ internal sealed class DefaultResolver(IServiceProvider provider, ServiceRegistry
         var cache = GetOrCreateCtorCache(descriptor.ImplementationType);
         var ctor = SelectBestConstructor(cache, parameters ?? [], descriptor.ImplementationType);
         var args = BuildArguments(cache.GetParameterInfos(ctor), parameters ?? []);
-        return (T)ctor.Invoke(args);
+        return (T)ctor.Invoke(BindingFlags.DoNotWrapExceptions, null, args, null);
     }
 
     /// <summary>

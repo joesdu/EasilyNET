@@ -86,9 +86,13 @@ internal sealed class PersistentConnection(IConnectionFactory connFactory, IOpti
                 {
                     await _reconnectTask.ConfigureAwait(false);
                 }
-                catch (Exception ex) when (logger.IsEnabled(LogLevel.Warning))
+                catch (Exception ex)
                 {
-                    logger.LogWarning(ex, "等待重连任务完成时发生错误");
+                    // 注意: 不能把日志级别判断写进异常过滤器,否则该级别被关闭时异常会直接逃逸,改变控制流
+                    if (logger.IsEnabled(LogLevel.Warning))
+                    {
+                        logger.LogWarning(ex, "等待重连任务完成时发生错误");
+                    }
                 }
             }
             _reconnectCts.Dispose();
@@ -118,9 +122,12 @@ internal sealed class PersistentConnection(IConnectionFactory connFactory, IOpti
                 // ignore
             }
         }
-        catch (Exception ex) when (logger.IsEnabled(LogLevel.Critical))
+        catch (Exception ex)
         {
-            logger.LogCritical(ex, "清理RabbitMQ连接时发生严重错误");
+            if (logger.IsEnabled(LogLevel.Critical))
+            {
+                logger.LogCritical(ex, "清理RabbitMQ连接时发生严重错误");
+            }
         }
         finally
         {
@@ -188,9 +195,12 @@ internal sealed class PersistentConnection(IConnectionFactory connFactory, IOpti
                 _currentChannel = channel;
                 return channel;
             }
-            catch (Exception ex) when (logger.IsEnabled(LogLevel.Error))
+            catch (Exception ex)
             {
-                logger.LogError(ex, "创建RabbitMQ通道失败，将重新进入重连流程");
+                if (logger.IsEnabled(LogLevel.Error))
+                {
+                    logger.LogError(ex, "创建RabbitMQ通道失败，将重新进入重连流程");
+                }
                 // 如果连接也坏了，触发重连
                 if (_currentConnection is not { IsOpen: true })
                 {
@@ -269,9 +279,12 @@ internal sealed class PersistentConnection(IConnectionFactory connFactory, IOpti
                 RabbitBusMetrics.ActiveConnections.Add(1);
                 RabbitBusMetrics.SetConnectionState(true);
             }
-            catch (Exception ex) when (logger.IsEnabled(LogLevel.Error))
+            catch (Exception ex)
             {
-                logger.LogError(ex, "初始化RabbitMQ连接失败，进入后台重连");
+                if (logger.IsEnabled(LogLevel.Error))
+                {
+                    logger.LogError(ex, "初始化RabbitMQ连接失败，进入后台重连");
+                }
                 RabbitBusMetrics.SetConnectionState(false);
                 // 不能在此处 await，因为当前持有锁，而 StartReconnectProcess 也需要锁，会导致死锁。
                 _ = StartReconnectProcess(cancellationToken);
@@ -478,9 +491,12 @@ internal sealed class PersistentConnection(IConnectionFactory connFactory, IOpti
                 {
                     newChannel = await CreateChannelAsync(newConnection, cancellationToken).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (logger.IsEnabled(LogLevel.Error))
+                catch (Exception ex)
                 {
-                    logger.LogError(ex, "创建RabbitMQ通道失败，清理新连接");
+                    if (logger.IsEnabled(LogLevel.Error))
+                    {
+                        logger.LogError(ex, "创建RabbitMQ通道失败，清理新连接");
+                    }
                     await SafeDisposeAsync(newConnection, "新连接").ConfigureAwait(false);
                     throw;
                 }
@@ -511,8 +527,9 @@ internal sealed class PersistentConnection(IConnectionFactory connFactory, IOpti
                 }
                 break;
             }
-            catch (Exception ex) when (logger.IsEnabled(LogLevel.Warning))
+            catch (Exception ex)
             {
+                // 必须无条件捕获: 若以日志级别作为过滤条件,Warning 被关闭时首次失败就会逃出重试循环,重连永久停止
                 attempt++;
                 var backoff = BackoffUtility.Exponential(Math.Min(6, attempt), baseInterval, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30));
                 if (logger.IsEnabled(LogLevel.Warning))

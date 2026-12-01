@@ -39,10 +39,9 @@ public static class RandomExtensions
             {
                 throw new ArgumentOutOfRangeException(nameof(startIndex), "startIndex must be less than maxValue.");
             }
-            Span<byte> buffer = stackalloc byte[4];
-            RandomNumberGenerator.Fill(buffer);
-            var randomValue = BitConverter.ToInt32(buffer);
-            return new Random(randomValue).Next(startIndex, maxValue);
+            // 直接使用 CSPRNG 取值(均匀分布、无分配)。
+            // 旧实现仅用 4 字节随机数作为种子构造 Random 再取首个值,结果是 32 位种子的确定性函数,且每次调用都分配一个 Random
+            return startIndex == maxValue ? startIndex : RandomNumberGenerator.GetInt32(startIndex, maxValue);
         }
 
         /// <summary>

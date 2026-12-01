@@ -239,7 +239,7 @@ internal sealed class ConsumerManager(PersistentConnection conn, EventConfigurat
 
     private static async Task ConfigureQosIfNeeded(EventConfiguration config, IChannel channel, QosConfig defaultQos, CancellationToken ct)
     {
-        var qosToUse = config.Qos.PrefetchCount > 0 ? config.Qos : defaultQos;
+        var qosToUse = config.Qos is { IsConfigured: true, PrefetchCount: > 0 } ? config.Qos : defaultQos;
         if (qosToUse.PrefetchCount > 0)
         {
             await channel.BasicQosAsync(qosToUse.PrefetchSize, qosToUse.PrefetchCount, qosToUse.Global, ct).ConfigureAwait(false);

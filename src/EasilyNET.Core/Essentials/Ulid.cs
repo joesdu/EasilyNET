@@ -906,14 +906,8 @@ public readonly struct Ulid : IEquatable<Ulid>, ISpanFormattable, ISpanParsable<
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool EqualsCore(in Ulid left, in Ulid right)
     {
-#if NET10_0_OR_GREATER
-        if (Vector256.IsHardwareAccelerated)
-        {
-            var vA = Unsafe.As<Ulid, Vector256<byte>>(ref Unsafe.AsRef(in left));
-            var vB = Unsafe.As<Ulid, Vector256<byte>>(ref Unsafe.AsRef(in right));
-            return vA == vB;
-        }
-#endif
+        // Ulid 只有 16 字节,只能按 Vector128 比较。
+        // 若按 Vector256 重解释会越界读取相邻的 16 字节内存并参与比较,导致相同的 Ulid 被判为不相等。
         if (Vector128.IsHardwareAccelerated)
         {
             return Unsafe.As<Ulid, Vector128<byte>>(ref Unsafe.AsRef(in left)) == Unsafe.As<Ulid, Vector128<byte>>(ref Unsafe.AsRef(in right));

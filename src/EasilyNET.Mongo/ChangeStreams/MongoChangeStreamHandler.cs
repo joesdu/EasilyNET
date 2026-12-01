@@ -108,8 +108,11 @@ public abstract class MongoChangeStreamHandler<TDocument>(
         {
             try
             {
-                await WatchCollectionAsync(stoppingToken).ConfigureAwait(false);
-                retryCount = 0; // Reset on successful connection
+                // 有实际进展(成功处理事件,或空批次表示连接正常)即重置重试计数。
+                // 旧实现只在 WatchCollectionAsync 正常返回时重置,而它几乎从不返回,导致零星故障在进程生命周期内累积,
+                // 第 MaxRetryAttempts+1 次故障(哪怕相隔数月)就会永久停止处理器
+                await WatchCollectionAsync(stoppingToken, () => retryCount = 0).ConfigureAwait(false);
+                retryCount = 0;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -153,7 +156,7 @@ public abstract class MongoChangeStreamHandler<TDocument>(
         logger.LogInformation("Change stream handler for collection {CollectionName} has stopped.", collectionName);
     }
 
-    private async Task WatchCollectionAsync(CancellationToken stoppingToken)
+    private async Task WatchCollectionAsync(CancellationToken stoppingToken, Action onProgress)
     {
         var collection = database.GetCollection<TDocument>(collectionName);
         var pipeline = BuildPipeline();
@@ -177,17 +180,13 @@ public abstract class MongoChangeStreamHandler<TDocument>(
         {
             while (await cursor.MoveNextAsync(stoppingToken).ConfigureAwait(false))
             {
+                var batchEmpty = true;
                 foreach (var change in cursor.Current)
                 {
+                    batchEmpty = false;
                     try
                     {
                         await HandleChangeAsync(change, stoppingToken).ConfigureAwait(false);
-                        // Update resume token after successful processing
-                        Interlocked.Exchange(ref _resumeToken, change.ResumeToken);
-                        if (_options.PersistResumeToken)
-                        {
-                            await PersistResumeTokenThrottledAsync(change.ResumeToken, stoppingToken).ConfigureAwait(false);
-                        }
                     }
                     catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                     {
@@ -197,7 +196,25 @@ public abstract class MongoChangeStreamHandler<TDocument>(
                     {
                         logger.LogError(ex, "Error handling change event for collection {CollectionName}. OperationType={OperationType}",
                             collectionName, change.OperationType);
+                        if (!_options.SkipFailedEvents)
+                        {
+                            // 不推进恢复令牌,交给外层循环从最后一个成功处理的事件处重新打开变更流,保证失败事件被重新投递(至少一次)。
+                            // 旧实现只记录日志并继续,下一个成功事件会把令牌推进到失败事件之后,该事件永久丢失
+                            throw new InvalidOperationException($"Change stream handler failed for collection '{collectionName}'; the event will be redelivered.", ex);
+                        }
                     }
+                    // Update resume token after successful processing (or after a deliberately skipped event)
+                    Interlocked.Exchange(ref _resumeToken, change.ResumeToken);
+                    if (_options.PersistResumeToken)
+                    {
+                        await PersistResumeTokenThrottledAsync(change.ResumeToken, stoppingToken).ConfigureAwait(false);
+                    }
+                    onProgress();
+                }
+                if (batchEmpty)
+                {
+                    // 空批次说明与服务端的连接正常
+                    onProgress();
                 }
             }
         }
@@ -257,8 +274,10 @@ public abstract class MongoChangeStreamHandler<TDocument>(
 
     private TimeSpan CalculateRetryDelay(int retryCount)
     {
-        var delay = TimeSpan.FromTicks(_options.RetryDelay.Ticks * (long)Math.Pow(2, retryCount - 1));
-        return delay > _options.MaxRetryDelay ? _options.MaxRetryDelay : delay;
+        // 以 double 计算并限制指数: 旧实现 Ticks * 2^(n-1) 在约第 40 次时溢出为负数,Task.Delay 抛异常导致宿主停止
+        var factor = Math.Pow(2, Math.Clamp(retryCount - 1, 0, 30));
+        var ms = Math.Min(_options.RetryDelay.TotalMilliseconds * factor, _options.MaxRetryDelay.TotalMilliseconds);
+        return TimeSpan.FromMilliseconds(Math.Max(ms, 0));
     }
 
     // MongoDB server error codes that mean the change-stream resume point is gone:

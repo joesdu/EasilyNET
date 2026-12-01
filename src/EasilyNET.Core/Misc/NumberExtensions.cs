@@ -39,7 +39,7 @@ public static partial class NumberExtensions
     /// </param>
     public static string ToRmb(this decimal number)
     {
-        var s = number.ToString("#L#E#D#C#K#E#D#C#J#E#D#C#I#E#D#C#H#E#D#C#G#E#D#C#F#E#D#C#.0B0A");
+        var s = number.ToString("#L#E#D#C#K#E#D#C#J#E#D#C#I#E#D#C#H#E#D#C#G#E#D#C#F#E#D#C#.0B0A", System.Globalization.CultureInfo.InvariantCulture); // 固定区域性: 小数点/负号随区域性变化时,后续按字符查表会越界
         var d = AmountNumber().Replace(s, "${b}${z}");
         return ToCapitalized().Replace(d, m => "负元空零壹贰叁肆伍陆柒捌玖空空空空空空空分角拾佰仟万亿兆京垓秭穰"[m.Value[0] - '-'].ToString());
     }

@@ -186,7 +186,13 @@ public static class DateTimeExtensions
         ///     <para xml:lang="en">The first day of the week (Sunday, Monday, etc.)</para>
         ///     <para xml:lang="zh">一周的第一天（周日、周一等）</para>
         /// </param>
-        public DateTime WeekStart(DayOfWeek firstDay) => dt.AddDays(-dt.DayOfWeek.DayNumber()).DayStart.AddDays((int)firstDay);
+        public DateTime WeekStart(DayOfWeek firstDay)
+        {
+            // 距离本周起始日已过去的天数(0..6)。旧实现仅在 firstDay 为周一时正确:
+            // 例如周日 + firstDay=周日 会返回上一个周日,周一 + firstDay=周三 会返回未来的周三
+            var diff = (7 + (int)dt.DayOfWeek - (int)firstDay) % 7;
+            return dt.AddDays(-diff).DayStart;
+        }
 
         /// <summary>
         ///     <para xml:lang="en">Gets the end time of the week that a specific day belongs to</para>
