@@ -242,30 +242,33 @@ builder.Services.AddMongoContext<MyDbContext>(builder.Configuration, c =>
 
 ### DateOnly / TimeOnly
 
-**TimeOnly 默认使用驱动官方的 `TimeOnlySerializer`（Int64 Ticks），无需任何注册。**
+**DateOnly 与 TimeOnly 默认使用驱动官方的序列化器，无需任何注册：**
+
+| 类型 | 官方默认存储 |
+|---|---|
+| `DateOnly` | BSON 日期（UTC 零点），可直接用日期运算符查询、排序 |
+| `TimeOnly` | Int64 Ticks |
+
 如果库中已有本库早期版本以字符串写入的数据，需要显式启用兼容模式：
 
 ```csharp
-// 兼容旧数据: 读写字符串格式(默认 "HH:mm:ss.ffffff");读取时同时接受旧字符串与官方 Ticks
+// 兼容旧数据: 读写字符串格式(DateOnly 默认 "yyyy-MM-dd",TimeOnly 默认 "HH:mm:ss.ffffff");读取时同时接受旧字符串与官方格式
+builder.Services.RegisterLegacyDateOnlySerializer();
 builder.Services.RegisterLegacyTimeOnlySerializer();
-// 迁移: 两种格式都能读,写入时改为官方 Ticks;数据迁移完成后删除这行即可回到官方默认方案
+// 自定义旧格式
+builder.Services.RegisterLegacyDateOnlySerializer("yyyy/MM/dd");
+// 迁移: 两种格式都能读,写入时改为官方格式;数据迁移完成后删除这些行即可回到官方默认方案
+builder.Services.RegisterLegacyDateOnlySerializer(writeOfficialFormat: true);
 builder.Services.RegisterLegacyTimeOnlySerializer(writeOfficialFormat: true);
 ```
 
-> `TimeOnlySerializerAsTicks` 已过时：它与官方默认方案存储的是同样的 Int64 Ticks，直接删除注册即可，已有数据不受影响。
-
-DateOnly 可选字符串或 Ticks 存储方式：
-
-```csharp
-// 字符串格式（默认 "yyyy-MM-dd"，便于阅读和查询）
-builder.Services.RegisterSerializer(new DateOnlySerializerAsString());
-// 自定义格式
-builder.Services.RegisterSerializer(new DateOnlySerializerAsString("yyyy/MM/dd"));
-// Ticks 格式（long 类型，节省空间）
-builder.Services.RegisterSerializer(new DateOnlySerializerAsTicks());
-```
-
-> ⚠️ 同一类型全局只能注册一种方案，且必须在使用 MongoDB 之前注册。
+> ⚠️ 字符串与官方格式混存的集合无法被一致地过滤、范围查询或排序（查询值按当前注册的格式渲染），数据迁移完成前请保留兼容注册。
+>
+> `DateOnlySerializerAsTicks` / `TimeOnlySerializerAsTicks` 已过时：
+> - `TimeOnly` 直接删除注册即可，官方默认方案的存储格式与它相同；
+> - `DateOnly` 改为注册 `new DateOnlySerializer(BsonType.Int64)`（存储格式相同），或迁移到官方默认的 BSON 日期。
+>
+> 同一类型全局只能注册一种方案，且必须在使用 MongoDB 之前注册。
 
 ### 动态 / JSON 类型
 
@@ -807,8 +810,8 @@ internal sealed class MongoModule : AppModule
         });
 
         // 序列化器
-        context.Services.RegisterSerializer(new DateOnlySerializerAsString());
-        // TimeOnly 使用驱动官方默认方案;兼容旧字符串数据时: context.Services.RegisterLegacyTimeOnlySerializer();
+        // DateOnly / TimeOnly 使用驱动官方默认方案;兼容旧字符串数据时:
+        // context.Services.RegisterLegacyDateOnlySerializer(); context.Services.RegisterLegacyTimeOnlySerializer();
         context.Services.RegisterSerializer(new JsonNodeSerializer());
         context.Services.RegisterSerializer(new JsonObjectSerializer());
         context.Services.RegisterDynamicSerializer();
@@ -1110,10 +1113,9 @@ builder.Services.ConfigureMongoConventions(c =>
 ### 5.2 自定义序列化器（在 `AddMongoContext` 之后注册）
 
 ```csharp
-// DateOnly —— 字符串可读，或 Ticks 省空间（二者同类型只能选其一）
-builder.Services.RegisterSerializer(new DateOnlySerializerAsString());     // 默认 "yyyy-MM-dd"
-// TimeOnly 默认使用驱动官方方案(Int64 Ticks);已有旧字符串数据时: builder.Services.RegisterLegacyTimeOnlySerializer();
-// builder.Services.RegisterSerializer(new DateOnlySerializerAsTicks());
+// DateOnly / TimeOnly 默认使用驱动官方方案,无需注册;已有旧字符串数据时:
+// builder.Services.RegisterLegacyDateOnlySerializer();
+// builder.Services.RegisterLegacyTimeOnlySerializer();
 
 // 动态类型 / 匿名对象（快速验证、原型）
 builder.Services.RegisterDynamicSerializer();
@@ -1433,5 +1435,5 @@ builder.Services.AddMongoContext<AppDbContext>(builder.Configuration, c =>
 | Atlas Search 索引未生成 | 确认 Atlas 或 8.2+；索引创建异步需等待；查日志 `Failed to ensure search indexes`；确认已调用 `AddMongoSearchIndexCreation<T>()`。 |
 | 注入 `IMongoClient`/`IMongoDatabase` 报找不到 | 已不再注册，改用 `db.Client` / `db.Database`。 |
 | `ConfigureMongoConventions` 不生效 | 必须在所有 `AddMongoContext` **之前**调用，且最多一次。 |
-| 同类型 `DateOnly` 序列化器冲突 | String 与 Ticks 同类型只能注册其一。 |
+| 同类型 `DateOnly`/`TimeOnly` 序列化器冲突 | 同一类型只能注册一个序列化器,且须在使用 MongoDB 之前注册;官方默认方案无需注册。 |
 | 跨时区读到的时间不一致 | `ConfigureMongoConventions` 中设 `DateTimeSerializerKind = DateTimeKind.Utc`。 |

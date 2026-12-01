@@ -197,6 +197,46 @@ public class MongoRound3Tests
         Assert.AreEqual(new TimeOnly(8, 0), Read(migrate, "08:00:00.000000"));
     }
 
+    private static BsonValue WriteDate(IBsonSerializer<DateOnly> serializer, DateOnly value)
+    {
+        var doc = new BsonDocument();
+        using (var writer = new BsonDocumentWriter(doc))
+        {
+            writer.WriteStartDocument();
+            writer.WriteName("v");
+            serializer.Serialize(BsonSerializationContext.CreateRoot(writer), value);
+            writer.WriteEndDocument();
+        }
+        return doc["v"];
+    }
+
+    private static DateOnly ReadDate(IBsonSerializer<DateOnly> serializer, BsonValue value)
+    {
+        using var reader = new BsonDocumentReader(new("v", value));
+        reader.ReadStartDocument();
+        reader.ReadName();
+        return serializer.Deserialize(BsonDeserializationContext.CreateRoot(reader));
+    }
+
+    [TestMethod]
+    public void DateOnly_DefaultIsOfficialBsonDate_AndLegacyCompatReadsAllFormats()
+    {
+        var date = new DateOnly(2026, 12, 1);
+        // 未注册时使用驱动官方序列化器: BSON 日期(UTC 零点)
+        Assert.IsInstanceOfType<MongoDB.Bson.Serialization.Serializers.DateOnlySerializer>(BsonSerializer.LookupSerializer<DateOnly>());
+        Assert.AreEqual(BsonType.DateTime, WriteDate(BsonSerializer.LookupSerializer<DateOnly>(), date).BsonType);
+        // 兼容模式: 写字符串;读自定义格式字符串、默认格式字符串、官方 BSON 日期与旧 Ticks 均可
+        var legacy = new DateOnlySerializerAsString("yyyy/MM/dd");
+        Assert.AreEqual("2026/12/01", WriteDate(legacy, date).AsString);
+        Assert.AreEqual(date, ReadDate(legacy, "2026/12/01"));
+        Assert.AreEqual(date, ReadDate(legacy, "2026-12-01"));
+        Assert.AreEqual(date, ReadDate(legacy, new BsonDateTime(new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc))));
+        Assert.AreEqual(date, ReadDate(legacy, new BsonInt64(date.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc).Ticks)));
+        // 迁移模式: 写官方 BSON 日期
+        var migrate = new DateOnlySerializerAsString(DateOnlySerializerAsString.DefaultFormat, true);
+        Assert.AreEqual(BsonType.DateTime, WriteDate(migrate, date).BsonType);
+    }
+
     #endregion
 
     #region 6. 调试订阅器
