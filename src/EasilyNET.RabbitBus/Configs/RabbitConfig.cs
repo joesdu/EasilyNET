@@ -171,4 +171,10 @@ public sealed class RabbitConfig
     ///     <para xml:lang="zh">估算的每条重试项平均字节数，用于容量计算。默认 2048</para>
     /// </summary>
     public int RetryQueueAvgEntryBytes { get; set; } = 2048;
+
+    /// <summary>
+    /// 通过 WithConnection 传入的 ConnectionFactory 配置委托。创建真正的 ConnectionFactory 时会重新应用,
+    /// 以保留 TLS(Ssl)、心跳、认证机制、最大消息体等未映射到 RabbitConfig 的设置
+    /// </summary>
+    internal Action<ConnectionFactory>? ConnectionFactoryConfigurator { get; set; }
 }

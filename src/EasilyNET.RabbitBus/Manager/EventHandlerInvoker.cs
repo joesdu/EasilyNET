@@ -80,9 +80,9 @@ internal sealed class EventHandlerInvoker(IServiceProvider sp, IBusSerializer se
             {
                 action = await ProcessEventAsync(eventType, bodyBytes, ea, consumerIndex, eventHandlerCache, ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                throw; // 重新抛出以便外层处理
+                throw; // 总线关闭: 重新抛出以便外层处理(消息未确认,由 Broker 重新投递)
             }
             catch (Exception ex)
             {
@@ -192,7 +192,10 @@ internal sealed class EventHandlerInvoker(IServiceProvider sp, IBusSerializer se
             }
             return ConsumerAction.Nack;
         }
-        using var scope = _scopeFactory?.CreateScope();
+        // 使用异步作用域: 作用域内若存在仅实现 IAsyncDisposable 的服务,同步 Dispose 会抛异常,
+        // 导致处理器已成功的消息被当作失败而 Nack
+        AsyncServiceScope? scope = _scopeFactory?.CreateAsyncScope();
+        await using var scopeDisposal = ((IAsyncDisposable?)scope ?? NoopAsyncDisposable.Instance).ConfigureAwait(false);
         var provider = scope?.ServiceProvider ?? sp; // 无作用域时回退到根容器
         var config = eventRegistry.GetConfiguration(eventType);
 
@@ -217,7 +220,7 @@ internal sealed class EventHandlerInvoker(IServiceProvider sp, IBusSerializer se
             }
             return ConsumerAction.Ack;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }
@@ -528,7 +531,13 @@ internal sealed class EventHandlerInvoker(IServiceProvider sp, IBusSerializer se
             // 使用 resilience pipeline 包裹执行
             await pipeline.ExecuteAsync(async _ => await openDelegate(handler, @event).ConfigureAwait(false), ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // 仅总线关闭才视为取消并向上传播(消息保持未确认,由 Broker 重新投递).
+            // 处理器自身的超时/取消(如 HttpClient 超时抛出的 TaskCanceledException)属于处理失败,
+            // 不能当作成功而 Ack,否则消息会被静默丢失.
+            throw;
+        }
         catch (Exception ex)
         {
             if (logger.IsEnabled(LogLevel.Error))
@@ -537,6 +546,13 @@ internal sealed class EventHandlerInvoker(IServiceProvider sp, IBusSerializer se
             }
             throw; // 传播以便上层决定是否 Nack/重试 (当前逻辑: 传播会导致整体 catch, 不执行 ACK)
         }
+    }
+
+    private sealed class NoopAsyncDisposable : IAsyncDisposable
+    {
+        internal static readonly NoopAsyncDisposable Instance = new();
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private static Func<object, object, Task> GetOrAddOpenDelegate(Type handlerType, Type eventType)
