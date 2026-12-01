@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
-using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 
 // ReSharper disable UnusedMember.Global
 // ReSharper disable UnusedType.Global
@@ -121,19 +122,20 @@ public sealed class SimpleEventAggregator : IEventAggregator, IDisposable
     private sealed class MessageSubscriptions<TMessage> : IMessageSubscriptions where TMessage : class
     {
         private readonly Lock _lock = new();
-        private readonly List<Subscription> _subscribers = [];
+
+        // 弱订阅的委托存放在以订阅者为键的 ConditionalWeakTable 中: 委托与订阅者同生命周期,
+        // 即使委托(闭包)捕获了订阅者也不会使其无法回收,且可直接调用委托而无需反射
+        private readonly ConditionalWeakTable<object, List<Action<TMessage>>> _weakHandlers = new();
+
+        // 写时复制的订阅快照: Send 无需加锁、无需分配
+        private Entry[] _entries = [];
 
         public void Unregister(object recipient)
         {
             lock (_lock)
             {
-                for (var i = _subscribers.Count - 1; i >= 0; i--)
-                {
-                    if (_subscribers[i].Matches(recipient))
-                    {
-                        _subscribers.RemoveAt(i);
-                    }
-                }
+                _weakHandlers.Remove(recipient);
+                _entries = Array.FindAll(_entries, e => !e.Matches(recipient));
             }
         }
 
@@ -141,113 +143,87 @@ public sealed class SimpleEventAggregator : IEventAggregator, IDisposable
         {
             lock (_lock)
             {
-                _subscribers.Add(new(recipient, action, strong));
-            }
-        }
-
-        public void Send(TMessage message)
-        {
-            List<Subscription> snapshot;
-            lock (_lock)
-            {
-                snapshot = [.. _subscribers];
-            }
-            List<Subscription>? deadSubscribers = null;
-            foreach (var sub in snapshot)
-            {
-                if (!sub.Invoke(message))
-                {
-                    (deadSubscribers ??= []).Add(sub);
-                }
-            }
-            // No allocation/removal on the common (no dead subscribers) path.
-            if (deadSubscribers is null)
-            {
-                return;
-            }
-            var dead = new HashSet<Subscription>(deadSubscribers); // O(1) Contains -> RemoveAll is O(n), not O(n*m)
-            lock (_lock)
-            {
-                _subscribers.RemoveAll(dead.Contains);
-            }
-        }
-
-        private sealed class Subscription
-        {
-            private readonly Action<TMessage>? _action;
-            private readonly MethodInfo? _method;
-            private readonly object? _strongRecipient;
-            private readonly WeakReference? _weakRecipient;
-
-            public Subscription(object recipient, Action<TMessage> action, bool strong)
-            {
                 if (strong)
                 {
-                    _strongRecipient = recipient;
-                    _action = action;
+                    _entries = [.. _entries, new(null, recipient, action)];
+                    return;
                 }
-                else
+                if (_weakHandlers.TryGetValue(recipient, out var handlers))
                 {
-                    _weakRecipient = new(recipient);
-                    // If the action's target is the recipient, we must not hold the action strongly
-                    // to avoid a memory leak (Action -> Target -> Recipient).
-                    // We store the MethodInfo instead and invoke it via reflection.
-                    if (action.Target == recipient)
-                    {
-                        _method = action.Method;
-                    }
-                    else
-                    {
-                        // If the target is not the recipient (e.g. a closure or static method),
-                        // we store the action. Note that if the closure captures the recipient,
-                        // it will still leak, but we can't easily detect that.
-                        _action = action;
-                    }
+                    // 同一订阅者的多个处理器共用一个条目;替换为新列表,避免与正在遍历旧列表的 Send 冲突
+                    _weakHandlers.AddOrUpdate(recipient, [.. handlers, action]);
+                    return;
                 }
+                _weakHandlers.Add(recipient, [action]);
+                _entries = [.. _entries, new(new(recipient), null, null)];
             }
+        }
 
-            public bool Matches(object recipient) =>
-                _strongRecipient != null
-                    ? ReferenceEquals(_strongRecipient, recipient)
-                    : _weakRecipient?.Target is { } target && ReferenceEquals(target, recipient);
-
-            public bool Invoke(TMessage message)
+        /// <summary>
+        /// 依次通知所有订阅者。单个订阅者抛出的异常不会中断对其余订阅者的投递,
+        /// 全部执行完后统一抛出(一个异常时原样抛出,多个时包装为 <see cref="AggregateException" />)。
+        /// </summary>
+        public void Send(TMessage message)
+        {
+            var entries = Volatile.Read(ref _entries);
+            List<Exception>? errors = null;
+            var hasDead = false;
+            foreach (var entry in entries)
             {
-                if (_strongRecipient != null)
-                {
-                    _action!(message);
-                    return true;
-                }
-                var target = _weakRecipient?.Target;
-                if (target is null)
-                {
-                    return false;
-                }
-                if (_action != null)
-                {
-                    _action(message);
-                    return true;
-                }
-                if (_method == null)
-                {
-                    return true;
-                }
                 try
                 {
-                    _method.Invoke(target, [message]);
-                    return true;
+                    if (entry.StrongAction is { } strongAction)
+                    {
+                        strongAction(message);
+                        continue;
+                    }
+                    if (entry.WeakRecipient is null || !entry.WeakRecipient.TryGetTarget(out var target) || !_weakHandlers.TryGetValue(target, out var handlers))
+                    {
+                        hasDead = true;
+                        continue;
+                    }
+                    foreach (var handler in handlers)
+                    {
+                        try
+                        {
+                            handler(message);
+                        }
+                        catch (Exception ex)
+                        {
+                            (errors ??= []).Add(ex);
+                        }
+                    }
                 }
-                catch (TargetInvocationException)
+                catch (Exception ex)
                 {
-                    // Swallow the exception from the target method to avoid
-                    // breaking the notification flow for other subscribers.
+                    (errors ??= []).Add(ex);
                 }
-                catch
-                {
-                    // Ignore other errors
-                }
-                return true;
             }
+            if (hasDead)
+            {
+                lock (_lock)
+                {
+                    _entries = Array.FindAll(_entries, e => e.StrongAction is not null || (e.WeakRecipient is not null && e.WeakRecipient.TryGetTarget(out _)));
+                }
+            }
+            switch (errors)
+            {
+                case null:
+                    return;
+                case [var single]:
+                    ExceptionDispatchInfo.Capture(single).Throw();
+                    break;
+                default:
+                    throw new AggregateException($"One or more recipients of {typeof(TMessage).Name} threw an exception.", errors);
+            }
+        }
+
+        private sealed record Entry(WeakReference<object>? WeakRecipient, object? StrongRecipient, Action<TMessage>? StrongAction)
+        {
+            public bool Matches(object recipient) =>
+                StrongRecipient is not null
+                    ? ReferenceEquals(StrongRecipient, recipient)
+                    : WeakRecipient is not null && WeakRecipient.TryGetTarget(out var target) && ReferenceEquals(target, recipient);
         }
     }
 }

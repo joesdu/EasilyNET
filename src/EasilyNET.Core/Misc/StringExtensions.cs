@@ -126,12 +126,9 @@ public static partial class StringExtensions
                 delegate(Match m)
                 {
                     var str = m.ToString();
-                    if (!char.IsLower(str[0]))
-                    {
-                        return str;
-                    }
-                    var header = lower ? char.ToLower(str[0], CultureInfo.CurrentCulture) : char.ToUpper(str[0], CultureInfo.CurrentCulture);
-                    return $"{header}{str[1..]}";
+                    // 旧实现先判断"首字母不是小写就原样返回",导致 lower=true(默认)时永远不做任何转换
+                    var header = lower ? char.ToLowerInvariant(str[0]) : char.ToUpperInvariant(str[0]);
+                    return header == str[0] ? str : string.Concat(new ReadOnlySpan<char>(in header), str.AsSpan(1));
                 });
         }
 
@@ -215,14 +212,21 @@ public static partial class StringExtensions
         /// </param>
         public string Spacing(string spacingString, int spacingIndex)
         {
-            var sb = new StringBuilder(value);
-            for (var i = spacingIndex; i <= sb.Length; i += spacingIndex + 1)
+            // spacingIndex <= 0 时旧实现会无限循环直至内存耗尽
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(spacingIndex);
+            if (value.Length <= spacingIndex || string.IsNullOrEmpty(spacingString))
             {
-                if (i >= sb.Length)
+                return value;
+            }
+            // 顺序追加而非反复 Insert(O(n²)),并且对任意长度的分隔符都保持每 spacingIndex 个字符一组
+            var sb = new StringBuilder(value.Length + (((value.Length - 1) / spacingIndex) * spacingString.Length));
+            for (var i = 0; i < value.Length; i += spacingIndex)
+            {
+                if (i > 0)
                 {
-                    break;
+                    _ = sb.Append(spacingString);
                 }
-                _ = sb.Insert(i, spacingString);
+                _ = sb.Append(value.AsSpan(i, Math.Min(spacingIndex, value.Length - i)));
             }
             return sb.ToString();
         }
@@ -231,7 +235,9 @@ public static partial class StringExtensions
         ///     <para xml:lang="en">Check if a string is composed of pure numbers, generally used for validity verification of query string parameters</para>
         ///     <para xml:lang="zh">检查一个字符串是否是纯数字构成的,一般用于查询字符串参数的有效性验证</para>
         /// </summary>
-        public bool IsNumber() => value.Validate(@"^\d+$");
+        public bool IsNumber() =>
+            // 仅接受 ASCII 数字。正则 ^\d+$ 会放行其他 Unicode 数字(如阿拉伯-印度数字、全角数字),且 $ 允许末尾带一个换行符
+            !string.IsNullOrEmpty(value) && value.AsSpan().IndexOfAnyExceptInRange('0', '9') < 0;
 
         /// <summary>
         ///     <para xml:lang="en">Quickly verify if a string matches a specified regular expression</para>
@@ -535,28 +541,16 @@ public static partial class StringExtensions
             {
                 return false;
             }
-            var flag = false;
-            if (ignoreCase)
+            // 旧实现的两个分支写反了: ignoreCase=true 时反而区分大小写
+            var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            foreach (var item in array)
             {
-                foreach (var item in array)
+                if (value.Contains(item, comparison))
                 {
-                    if (value.Contains(item))
-                    {
-                        flag = true;
-                    }
+                    return true;
                 }
             }
-            else
-            {
-                foreach (var item in array)
-                {
-                    if (value?.IndexOf(item, StringComparison.InvariantCultureIgnoreCase) >= 0)
-                    {
-                        flag = true;
-                    }
-                }
-            }
-            return flag;
+            return false;
         }
 
         /// <summary>

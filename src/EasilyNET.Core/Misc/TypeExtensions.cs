@@ -163,38 +163,21 @@ public static partial class TypeExtensions
             {
                 return type.Name;
             }
-            // 计算所需的字节数
+            // 直接按字符拼接。旧实现以"字符数"估算 UTF-8 字节缓冲区,泛型参数名含非 ASCII 字符(如中文类名)时会越界抛异常,
+            // 且每个泛型参数的友好名称被递归计算两次(嵌套泛型为指数级开销)
             var typeName = FriendlyTypeNameRegex().Replace(type.Name, "");
-            var typeNameBytes = Encoding.UTF8.GetBytes(typeName);
             var genericArguments = typeInfo.GetGenericArguments();
-            var totalLength = typeNameBytes.Length + 2 + genericArguments.Sum(arg => arg.GetFriendlyTypeName().Length + 2); // 包括 '<' 和 '>'
-            totalLength -= 2;                                                                                               // 去掉最后一个 ", "
-            // 使用 Span<byte> 进行二进制处理
-            var buffer = totalLength <= 256 ? stackalloc byte[totalLength] : new byte[totalLength];
-            var offset = 0;
-            // 复制类型名称
-            typeNameBytes.CopyTo(buffer[offset..]);
-            offset += typeNameBytes.Length;
-            // 添加 '<'
-            buffer[offset++] = 0x3C; // '<'
-            // 复制泛型参数
+            var sb = new StringBuilder(typeName.Length + 2 + (genericArguments.Length * 16));
+            _ = sb.Append(typeName).Append('<');
             for (var i = 0; i < genericArguments.Length; i++)
             {
                 if (i > 0)
                 {
-                    buffer[offset++] = 0x2C; // ','
-                    buffer[offset++] = 0x20; // ' '
+                    _ = sb.Append(", ");
                 }
-                var argName = genericArguments[i].GetFriendlyTypeName();
-                var argNameBytes = Encoding.UTF8.GetBytes(argName);
-                argNameBytes.CopyTo(buffer[offset..]);
-                offset += argNameBytes.Length;
+                _ = sb.Append(genericArguments[i].GetFriendlyTypeName());
             }
-            // 添加 '>'
-            // ReSharper disable once RedundantAssignment
-            buffer[offset++] = 0x3E; // 这行代码中[offset++]是必要的
-            // 返回结果
-            return Encoding.UTF8.GetString(buffer);
+            return sb.Append('>').ToString();
         }
     }
 }

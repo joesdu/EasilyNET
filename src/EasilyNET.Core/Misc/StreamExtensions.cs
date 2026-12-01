@@ -182,7 +182,7 @@ public static class StreamExtensions
         /// </param>
         public List<string> ReadAllLines(Encoding encoding, bool closeAfter = true)
         {
-            using var sr = new StreamReader(stream, encoding);
+            using var sr = new StreamReader(stream, encoding, true, -1, true); // leaveOpen: 是否关闭由 closeAfter 决定
             var stringList = new List<string>();
             while (sr.ReadLine() is { } str)
             {
@@ -210,7 +210,7 @@ public static class StreamExtensions
         /// </param>
         public string ReadAllText(Encoding encoding, bool closeAfter = true)
         {
-            using var sr = new StreamReader(stream, encoding);
+            using var sr = new StreamReader(stream, encoding, true, -1, true); // leaveOpen: 是否关闭由 closeAfter 决定
             var text = sr.ReadToEnd();
             if (closeAfter)
             {
@@ -238,9 +238,13 @@ public static class StreamExtensions
         /// </param>
         public void WriteAllText(string content, Encoding encoding, bool closeAfter = true)
         {
-            using var sw = new StreamWriter(stream, encoding);
             stream.SetLength(0);
-            sw.Write(content);
+            // 必须先释放(刷新)写入器再关闭流: 否则缓冲区内容尚未落盘流就已关闭,数据丢失且释放写入器时抛 ObjectDisposedException。
+            // leaveOpen: 流是否关闭完全由 closeAfter 决定
+            using (var sw = new StreamWriter(stream, encoding, -1, true))
+            {
+                sw.Write(content);
+            }
             if (closeAfter)
             {
                 stream.Close();
@@ -266,13 +270,14 @@ public static class StreamExtensions
         /// </param>
         public void WriteAllLines(IEnumerable<string> lines, Encoding encoding, bool closeAfter = true)
         {
-            using var sw = new StreamWriter(stream, encoding);
             stream.SetLength(0);
-            foreach (var line in lines)
+            using (var sw = new StreamWriter(stream, encoding, -1, true))
             {
-                sw.WriteLine(line);
+                foreach (var line in lines)
+                {
+                    sw.WriteLine(line);
+                }
             }
-            sw.Flush();
             if (closeAfter)
             {
                 stream.Close();
@@ -298,7 +303,7 @@ public static class StreamExtensions
         /// </param>
         public async Task<List<string>> ReadAllLinesAsync(Encoding encoding, bool closeAfter = true, CancellationToken cancellationToken = default)
         {
-            using var sr = new StreamReader(stream, encoding);
+            using var sr = new StreamReader(stream, encoding, true, -1, true); // leaveOpen: 是否关闭由 closeAfter 决定
             var stringList = new List<string>();
             while (await sr.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } str)
             {
@@ -329,7 +334,7 @@ public static class StreamExtensions
         /// </param>
         public async Task<string> ReadAllTextAsync(Encoding encoding, bool closeAfter = true, CancellationToken cancellationToken = default)
         {
-            using var sr = new StreamReader(stream, encoding);
+            using var sr = new StreamReader(stream, encoding, true, -1, true); // leaveOpen: 是否关闭由 closeAfter 决定
             var text = await sr.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
             if (closeAfter)
             {
@@ -360,10 +365,13 @@ public static class StreamExtensions
         /// </param>
         public async Task WriteAllTextAsync(string content, Encoding encoding, bool closeAfter = true, CancellationToken cancellationToken = default)
         {
-            await using var sw = new StreamWriter(stream, encoding);
             stream.SetLength(0);
-            await sw.WriteAsync(content.AsMemory(), cancellationToken).ConfigureAwait(false);
-            await sw.FlushAsync(cancellationToken).ConfigureAwait(false);
+            var sw = new StreamWriter(stream, encoding, -1, true);
+            await using (sw.ConfigureAwait(false))
+            {
+                await sw.WriteAsync(content.AsMemory(), cancellationToken).ConfigureAwait(false);
+                await sw.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
             if (closeAfter)
             {
                 await stream.DisposeAsync().ConfigureAwait(false);
@@ -392,13 +400,16 @@ public static class StreamExtensions
         /// </param>
         public async Task WriteAllLinesAsync(IEnumerable<string> lines, Encoding encoding, bool closeAfter = true, CancellationToken cancellationToken = default)
         {
-            await using var sw = new StreamWriter(stream, encoding);
             stream.SetLength(0);
-            foreach (var line in lines)
+            var sw = new StreamWriter(stream, encoding, -1, true);
+            await using (sw.ConfigureAwait(false))
             {
-                await sw.WriteLineAsync(line.AsMemory(), cancellationToken).ConfigureAwait(false);
+                foreach (var line in lines)
+                {
+                    await sw.WriteLineAsync(line.AsMemory(), cancellationToken).ConfigureAwait(false);
+                }
+                await sw.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
-            await sw.FlushAsync(cancellationToken).ConfigureAwait(false);
             if (closeAfter)
             {
                 await stream.DisposeAsync().ConfigureAwait(false);

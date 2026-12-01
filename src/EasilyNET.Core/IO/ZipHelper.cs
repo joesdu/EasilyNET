@@ -72,8 +72,41 @@ public static class ZipHelper
     ///     <para xml:lang="zh">目标目录</para>
     /// </param>
     /// <exception cref="FileNotFoundException"></exception>
-    public static void UnZipFile(string zipFile, string destinationDirectory)
+    /// <remarks>
+    ///     <para xml:lang="en">No size limit is applied. For archives from untrusted sources use the overload with limits (zip-bomb protection).</para>
+    ///     <para xml:lang="zh">不限制解压大小。对来源不可信的压缩包请使用带限制参数的重载(防止压缩炸弹)。</para>
+    /// </remarks>
+    public static void UnZipFile(string zipFile, string destinationDirectory) => UnZipFile(zipFile, destinationDirectory, long.MaxValue, int.MaxValue);
+
+    /// <summary>
+    ///     <para xml:lang="en">Extract a Zip file to a specified directory with extraction limits (zip-bomb protection)</para>
+    ///     <para xml:lang="zh">带解压限制(防压缩炸弹)地解压缩文件到指定目录</para>
+    /// </summary>
+    /// <param name="zipFile">
+    ///     <para xml:lang="en">Zip file</para>
+    ///     <para xml:lang="zh">Zip文件</para>
+    /// </param>
+    /// <param name="destinationDirectory">
+    ///     <para xml:lang="en">Destination directory</para>
+    ///     <para xml:lang="zh">目标目录</para>
+    /// </param>
+    /// <param name="maxTotalBytes">
+    ///     <para xml:lang="en">Maximum total number of decompressed bytes written across all entries</para>
+    ///     <para xml:lang="zh">所有条目解压后写出的最大总字节数</para>
+    /// </param>
+    /// <param name="maxEntries">
+    ///     <para xml:lang="en">Maximum number of entries in the archive</para>
+    ///     <para xml:lang="zh">压缩包允许的最大条目数</para>
+    /// </param>
+    /// <exception cref="FileNotFoundException"></exception>
+    /// <exception cref="InvalidDataException">
+    ///     <para xml:lang="en">Thrown (as inner exception) when a limit is exceeded</para>
+    ///     <para xml:lang="zh">超出限制时抛出(作为内部异常)</para>
+    /// </exception>
+    public static void UnZipFile(string zipFile, string destinationDirectory, long maxTotalBytes, int maxEntries = int.MaxValue)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTotalBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEntries);
         if (!File.Exists(zipFile))
         {
             throw new FileNotFoundException($"Zip file '{zipFile}' does not exist.");
@@ -82,6 +115,8 @@ public static class ZipHelper
         {
             Directory.CreateDirectory(destinationDirectory);
             using var zipArchive = ZipFile.OpenRead(zipFile);
+            ExtractionBudget.EnsureEntryCount(zipArchive.Entries.Count, maxEntries);
+            var budget = new ExtractionBudget(maxTotalBytes);
             foreach (var entry in zipArchive.Entries)
             {
                 var fullPath = GetSafeExtractionPath(destinationDirectory, entry.FullName);
@@ -96,7 +131,7 @@ public static class ZipHelper
                 }
                 using var entryStream = entry.Open();
                 using var outStream = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                entryStream.CopyTo(outStream);
+                budget.Copy(entryStream, outStream);
             }
         }
         catch (Exception ex)
@@ -184,8 +219,40 @@ public static class ZipHelper
     ///     <para xml:lang="en">Extract a Zip file asynchronously to a specified directory</para>
     ///     <para xml:lang="zh">异步解压缩文件到指定目录</para>
     /// </summary>
-    public static async Task UnZipFileAsync(string zipFile, string destinationDirectory, CancellationToken cancellationToken = default)
+    /// <remarks>
+    ///     <para xml:lang="en">No size limit is applied. For archives from untrusted sources use the overload with limits (zip-bomb protection).</para>
+    ///     <para xml:lang="zh">不限制解压大小。对来源不可信的压缩包请使用带限制参数的重载(防止压缩炸弹)。</para>
+    /// </remarks>
+    public static Task UnZipFileAsync(string zipFile, string destinationDirectory, CancellationToken cancellationToken = default) => UnZipFileAsync(zipFile, destinationDirectory, long.MaxValue, int.MaxValue, cancellationToken);
+
+    /// <summary>
+    ///     <para xml:lang="en">Extract a Zip file asynchronously with extraction limits (zip-bomb protection)</para>
+    ///     <para xml:lang="zh">带解压限制(防压缩炸弹)地异步解压缩文件到指定目录</para>
+    /// </summary>
+    /// <param name="zipFile">
+    ///     <para xml:lang="en">Zip file</para>
+    ///     <para xml:lang="zh">Zip文件</para>
+    /// </param>
+    /// <param name="destinationDirectory">
+    ///     <para xml:lang="en">Destination directory</para>
+    ///     <para xml:lang="zh">目标目录</para>
+    /// </param>
+    /// <param name="maxTotalBytes">
+    ///     <para xml:lang="en">Maximum total number of decompressed bytes written across all entries</para>
+    ///     <para xml:lang="zh">所有条目解压后写出的最大总字节数</para>
+    /// </param>
+    /// <param name="maxEntries">
+    ///     <para xml:lang="en">Maximum number of entries in the archive</para>
+    ///     <para xml:lang="zh">压缩包允许的最大条目数</para>
+    /// </param>
+    /// <param name="cancellationToken">
+    ///     <para xml:lang="en">Cancellation token</para>
+    ///     <para xml:lang="zh">取消令牌</para>
+    /// </param>
+    public static async Task UnZipFileAsync(string zipFile, string destinationDirectory, long maxTotalBytes, int maxEntries, CancellationToken cancellationToken = default)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTotalBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEntries);
         if (!File.Exists(zipFile))
         {
             throw new FileNotFoundException($"Zip file '{zipFile}' does not exist.");
@@ -193,24 +260,20 @@ public static class ZipHelper
         try
         {
             Directory.CreateDirectory(destinationDirectory);
-            await using var fs = new FileStream(zipFile, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            await using var archive = new ZipArchive(fs, ZipArchiveMode.Read, true);
-            foreach (var entry in archive.Entries)
+            var fs = new FileStream(zipFile, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await using (fs.ConfigureAwait(false))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var fullPath = GetSafeExtractionPath(destinationDirectory, entry.FullName);
-                var directoryPath = Path.GetDirectoryName(fullPath);
-                if (!string.IsNullOrEmpty(directoryPath))
+                var archive = new ZipArchive(fs, ZipArchiveMode.Read, true);
+                await using (archive.ConfigureAwait(false))
                 {
-                    Directory.CreateDirectory(directoryPath);
+                    ExtractionBudget.EnsureEntryCount(archive.Entries.Count, maxEntries);
+                    var budget = new ExtractionBudget(maxTotalBytes);
+                    foreach (var entry in archive.Entries)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        await ExtractEntryAsync(entry, destinationDirectory, budget, cancellationToken).ConfigureAwait(false);
+                    }
                 }
-                if (string.IsNullOrEmpty(entry.Name))
-                {
-                    continue; // Directory entry
-                }
-                await using var entryStream = await entry.OpenAsync(cancellationToken);
-                await using var outStream = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                await entryStream.CopyToAsync(outStream, cancellationToken);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -223,8 +286,44 @@ public static class ZipHelper
     ///     <para xml:lang="en">Extract a Zip file asynchronously and in parallel to a specified directory</para>
     ///     <para xml:lang="zh">并行异步解压到指定目录</para>
     /// </summary>
-    public static async Task UnZipFileParallelAsync(string zipFile, string destinationDirectory, int degreeOfParallelism = 0, CancellationToken cancellationToken = default)
+    /// <remarks>
+    ///     <para xml:lang="en">No size limit is applied. For archives from untrusted sources use the overload with limits (zip-bomb protection).</para>
+    ///     <para xml:lang="zh">不限制解压大小。对来源不可信的压缩包请使用带限制参数的重载(防止压缩炸弹)。</para>
+    /// </remarks>
+    public static Task UnZipFileParallelAsync(string zipFile, string destinationDirectory, int degreeOfParallelism = 0, CancellationToken cancellationToken = default) => UnZipFileParallelAsync(zipFile, destinationDirectory, long.MaxValue, int.MaxValue, degreeOfParallelism, cancellationToken);
+
+    /// <summary>
+    ///     <para xml:lang="en">Extract a Zip file asynchronously and in parallel with extraction limits (zip-bomb protection)</para>
+    ///     <para xml:lang="zh">带解压限制(防压缩炸弹)地并行异步解压到指定目录</para>
+    /// </summary>
+    /// <param name="zipFile">
+    ///     <para xml:lang="en">Zip file</para>
+    ///     <para xml:lang="zh">Zip文件</para>
+    /// </param>
+    /// <param name="destinationDirectory">
+    ///     <para xml:lang="en">Destination directory</para>
+    ///     <para xml:lang="zh">目标目录</para>
+    /// </param>
+    /// <param name="maxTotalBytes">
+    ///     <para xml:lang="en">Maximum total number of decompressed bytes written across all entries</para>
+    ///     <para xml:lang="zh">所有条目解压后写出的最大总字节数</para>
+    /// </param>
+    /// <param name="maxEntries">
+    ///     <para xml:lang="en">Maximum number of entries in the archive</para>
+    ///     <para xml:lang="zh">压缩包允许的最大条目数</para>
+    /// </param>
+    /// <param name="degreeOfParallelism">
+    ///     <para xml:lang="en">Degree of parallelism, 0 means processor count</para>
+    ///     <para xml:lang="zh">并行度,0 表示处理器数量</para>
+    /// </param>
+    /// <param name="cancellationToken">
+    ///     <para xml:lang="en">Cancellation token</para>
+    ///     <para xml:lang="zh">取消令牌</para>
+    /// </param>
+    public static async Task UnZipFileParallelAsync(string zipFile, string destinationDirectory, long maxTotalBytes, int maxEntries, int degreeOfParallelism = 0, CancellationToken cancellationToken = default)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTotalBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEntries);
         if (!File.Exists(zipFile))
         {
             throw new FileNotFoundException($"Zip file '{zipFile}' does not exist.");
@@ -232,42 +331,63 @@ public static class ZipHelper
         try
         {
             Directory.CreateDirectory(destinationDirectory);
-            // Get all entry names first using a single open
-            List<string> entries;
-            await using (var fs = new FileStream(zipFile, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan))
-            await using (var archive = new ZipArchive(fs, ZipArchiveMode.Read, false))
+            int entryCount;
+            using (var archive = ZipFile.OpenRead(zipFile))
             {
-                entries = [.. archive.Entries.Select(e => e.FullName)];
+                entryCount = archive.Entries.Count;
             }
-            if (entries.Count == 0)
+            ExtractionBudget.EnsureEntryCount(entryCount, maxEntries);
+            if (entryCount == 0)
             {
                 return;
             }
-            var dop = degreeOfParallelism <= 0 ? Environment.ProcessorCount : degreeOfParallelism;
-            await Parallel.ForEachAsync(entries, new ParallelOptions { MaxDegreeOfParallelism = dop, CancellationToken = cancellationToken }, async (entryName, ct) =>
+            var budget = new ExtractionBudget(maxTotalBytes);
+            var dop = Math.Min(degreeOfParallelism <= 0 ? Environment.ProcessorCount : degreeOfParallelism, entryCount);
+            // 按条目下标分片,每个工作者只打开一次压缩包并处理自己的分片。
+            // 旧实现每个条目都重新打开文件并重新解析整个中央目录(O(n²)),且用 GetEntry 按名称查找,重名条目会互相冲突
+            await Parallel.ForEachAsync(Enumerable.Range(0, dop), new ParallelOptions { MaxDegreeOfParallelism = dop, CancellationToken = cancellationToken }, async (worker, ct) =>
             {
-                // For thread-safety, open the archive per task
-                await using var fs2 = new FileStream(zipFile, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                await using var archive2 = new ZipArchive(fs2, ZipArchiveMode.Read, true);
-                var entry2 = archive2.GetEntry(entryName);
-                if (entry2 is null || string.IsNullOrEmpty(entry2.Name))
+                var fs = new FileStream(zipFile, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                await using (fs.ConfigureAwait(false))
                 {
-                    return;
+                    var archive = new ZipArchive(fs, ZipArchiveMode.Read, true);
+                    await using (archive.ConfigureAwait(false))
+                    {
+                        for (var i = worker; i < archive.Entries.Count; i += dop)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            await ExtractEntryAsync(archive.Entries[i], destinationDirectory, budget, ct).ConfigureAwait(false);
+                        }
+                    }
                 }
-                var fullPath = GetSafeExtractionPath(destinationDirectory, entry2.FullName);
-                var directoryPath = Path.GetDirectoryName(fullPath);
-                if (!string.IsNullOrEmpty(directoryPath))
-                {
-                    Directory.CreateDirectory(directoryPath);
-                }
-                await using var entryStream = await entry2.OpenAsync(ct);
-                await using var outStream = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                await entryStream.CopyToAsync(outStream, ct);
-            });
+            }).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             throw new("Error occurred while unzipping file (parallel async).", ex);
+        }
+    }
+
+    private static async Task ExtractEntryAsync(ZipArchiveEntry entry, string destinationDirectory, ExtractionBudget budget, CancellationToken cancellationToken)
+    {
+        var fullPath = GetSafeExtractionPath(destinationDirectory, entry.FullName);
+        var directoryPath = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(directoryPath))
+        {
+            Directory.CreateDirectory(directoryPath);
+        }
+        if (string.IsNullOrEmpty(entry.Name))
+        {
+            return; // Directory entry
+        }
+        var entryStream = await entry.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using (entryStream.ConfigureAwait(false))
+        {
+            var outStream = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await using (outStream.ConfigureAwait(false))
+            {
+                await budget.CopyAsync(entryStream, outStream, cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -408,7 +528,7 @@ public static class ZipHelper
             using var entryStream = entry.Open();
             entryStream.Write(data, 0, data.Length);
         }
-        return [.. ms];
+        return ms.ToArray();
     }
 
     /// <summary>
@@ -427,6 +547,6 @@ public static class ZipHelper
             await using var entryStream = await entry.OpenAsync(cancellationToken);
             await entryStream.WriteAsync(data, cancellationToken);
         }
-        return [.. ms];
+        return ms.ToArray();
     }
 }

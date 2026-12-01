@@ -249,7 +249,7 @@ public sealed class AsyncLock : IDisposable
             if (Interlocked.CompareExchange(ref _state, 1, 0) == 0)
             {
                 // cleanup registration to avoid leaks since we won't use this waiter
-                waiter.CancellationRegistration.Dispose();
+                waiter.CancellationRegistration.Unregister(); // 持有 _sync 时不能用 Dispose(): 它会等待正在执行的取消回调,而回调需要 _sync,会死锁
                 return new(new Release(this));
             }
             waiter.Node = _waiters.AddLast(waiter);
