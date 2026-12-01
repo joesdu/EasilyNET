@@ -28,7 +28,7 @@ public sealed class DependencyAppModule : AppModule
         // Registration order is irrelevant to Microsoft.Extensions.DependencyInjection resolution,
         // so we register in discovery order. (A prior interface-graph "topological sort" added no value
         // and could throw a false "cyclic dependency" error.)
-        var types = AssemblyHelper.FindTypesByAttribute<DependencyInjectionAttribute>().ToList();
+        var types = AssemblyHelper.FindTypesByAttribute<DependencyInjectionAttribute>(false).ToList();
         // Apply the optional user-supplied registration filter (e.g. to exclude types by namespace/assembly).
         if (registry.RegistrationFilter is { } filter)
         {
@@ -40,7 +40,7 @@ public sealed class DependencyAppModule : AppModule
         }
         foreach (var impl in types)
         {
-            var attr = impl.GetCustomAttribute<DependencyInjectionAttribute>();
+            var attr = impl.GetCustomAttribute<DependencyInjectionAttribute>(false);
             var lifetime = attr?.Lifetime;
             if (lifetime is null)
             {
@@ -80,15 +80,20 @@ public sealed class DependencyAppModule : AppModule
                         }
                         continue;
                     }
-                    services.AddNamedService(attr.AsType, attr.ServiceKey, impl, lifetime.Value);
+                    if (attr.AddSelf)
+                    {
+                        // AsType + AddSelf: 以自身为键控锚点,AsType 转发到锚点。
+                        // 旧实现注册了两个独立工厂,Singleton/Scoped 下会得到两个不同实例
+                        services.AddNamedService(impl, attr.ServiceKey, impl, lifetime.Value);
+                        services.AddNamedServiceForward(attr.AsType, attr.ServiceKey, impl, lifetime.Value);
+                    }
+                    else
+                    {
+                        services.AddNamedService(attr.AsType, attr.ServiceKey, impl, lifetime.Value);
+                    }
                     if (logger.IsEnabled(LogLevel.Trace))
                     {
                         logger.LogTrace("Registered keyed service: {ServiceType} -> {Implementation} with key '{Key}'", attr.AsType.Name, impl.Name, attr.ServiceKey);
-                    }
-                    // AsType 指定后，如果还需要注册自身，需要显式设置 AddSelf
-                    if (attr.AddSelf)
-                    {
-                        services.AddNamedService(impl, attr.ServiceKey, impl, lifetime.Value);
                     }
                     continue;
                 }
@@ -107,7 +112,9 @@ public sealed class DependencyAppModule : AppModule
             if (attr is { SelfOnly: true })
             {
                 registry.RegisterImplementation(impl, impl);
-                services.Add(new(impl, p => p.CreateInstance(impl), lifetime.Value));
+                // 按类型注册: 由容器选择构造函数(多个公共构造函数时取可满足的最长者),且对 ValidateOnBuild 可见。
+                // 旧实现的 ActivatorUtilities.CreateFactory(t, Type.EmptyTypes) 在存在多个公共构造函数时解析即抛异常
+                services.Add(new(impl, impl, lifetime.Value));
                 if (logger.IsEnabled(LogLevel.Trace))
                 {
                     logger.LogTrace("Registered self-only service: {ServiceType}", impl.Name);
@@ -141,14 +148,14 @@ public sealed class DependencyAppModule : AppModule
             if (needAnchor)
             {
                 registry.RegisterImplementation(impl, impl);
-                services.Add(new(impl, p => p.CreateInstance(impl), lifetime.Value));
+                services.Add(new(impl, impl, lifetime.Value));
             }
             foreach (var serviceType in serviceTypes)
             {
                 registry.RegisterImplementation(serviceType, impl);
                 services.Add(needAnchor
                     ? new ServiceDescriptor(serviceType, p => p.GetRequiredService(impl), lifetime.Value)
-                    : new ServiceDescriptor(serviceType, p => p.CreateInstance(impl), lifetime.Value));
+                    : new ServiceDescriptor(serviceType, impl, lifetime.Value));
                 if (logger.IsEnabled(LogLevel.Trace))
                 {
                     logger.LogTrace("Registered service: {ServiceType} -> {Implementation}", serviceType.Name, impl.Name);

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Text;
+using System.Threading.Channels;
 
 // ReSharper disable UnusedMethodReturnValue.Global
 
@@ -38,8 +39,20 @@ public sealed class WebSocketSessionManager : IWebSocketSessionManager, IWebSock
     {
         var tasks = _sessions.Values
                              .Where(s => s.State == WebSocketState.Open)
-                             .Select(s => s.SendAsync(message, messageType, true, cancellationToken));
+                             .Select(s => SendToSessionAsync(s, message, messageType, cancellationToken));
         await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    private static async Task SendToSessionAsync(IWebSocketSession session, ReadOnlyMemory<byte> message, WebSocketMessageType messageType, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await session.SendAsync(message, messageType, true, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is WebSocketException or ChannelClosedException or ObjectDisposedException)
+        {
+            // 会话在状态检查与入队之间断开属于正常竞态: 跳过该会话,不能让单个客户端断线导致整次广播失败
+        }
     }
 
     /// <inheritdoc />

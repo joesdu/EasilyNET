@@ -1,7 +1,3 @@
-using System.Globalization;
-using System.Text.Json;
-using System.Text.Json.Serialization;
-
 // ReSharper disable UnusedMember.Global
 // ReSharper disable UnusedType.Global
 
@@ -14,29 +10,8 @@ namespace EasilyNET.WebCore.JsonConverters;
 ///     </para>
 ///     <para xml:lang="zh"><see cref="TimeOnly" /> 和可空 <see cref="TimeOnly" /> 类型的 JSON 转换器（用于将字符串类型的时间转换为后端可识别的 <see cref="TimeOnly" /> 类型）</para>
 /// </summary>
-public sealed class TimeOnlyJsonConverter : JsonConverter<TimeOnly?>
-{
-    /// <inheritdoc />
-    public override TimeOnly? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
-    {
-        var str = reader.GetString();
-        return string.IsNullOrWhiteSpace(str)
-                   ? null
-                   : TimeOnly.TryParseExact(str, Constant.TimeFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var result)
-                       ? result
-                       : null;
-    }
-
-    /// <inheritdoc />
-    public override void Write(Utf8JsonWriter writer, TimeOnly? value, JsonSerializerOptions options)
-    {
-        if (value.HasValue)
-        {
-            writer.WriteStringValue(value.Value.ToString(Constant.TimeFormat, CultureInfo.InvariantCulture));
-        }
-        else
-        {
-            writer.WriteNullValue();
-        }
-    }
-}
+/// <remarks>
+///     <para xml:lang="en">Handles both <c>TimeOnly</c> and <c>TimeOnly?</c>. Malformed input raises <see cref="System.Text.Json.JsonException" /> (HTTP 400 in ASP.NET Core) instead of silently becoming null.</para>
+///     <para xml:lang="zh">同时处理 <c>TimeOnly</c> 与 <c>TimeOnly?</c>。非法输入抛出 <see cref="System.Text.Json.JsonException" />(在 ASP.NET Core 中表现为 400),不再静默变为 null。</para>
+/// </remarks>
+public sealed class TimeOnlyJsonConverter() : ValueAndNullableJsonConverterFactory<TimeOnly>(new TimeOnlyValueConverter());

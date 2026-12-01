@@ -9,7 +9,8 @@ namespace EasilyNET.AutoDependencyInjection.Core.Attributes;
 ///     <para xml:lang="en">Automatically inject services with this attribute</para>
 ///     <para xml:lang="zh">配置此特性将自动进行注入</para>
 /// </summary>
-[AttributeUsage(AttributeTargets.Class)]
+// Inherited = false: 未标注的子类不应继承父类的生命周期/AsType/ServiceKey 而被意外注册(并可能覆盖父类的同一服务或键)
+[AttributeUsage(AttributeTargets.Class, Inherited = false)]
 public sealed class DependencyInjectionAttribute(ServiceLifetime lifetime) : Attribute
 {
     /// <summary>
