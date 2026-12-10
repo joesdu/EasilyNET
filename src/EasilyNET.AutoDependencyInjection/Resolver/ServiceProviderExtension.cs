@@ -15,7 +15,6 @@ namespace Microsoft.Extensions.DependencyInjection;
 /// </summary>
 public static class ServiceProviderExtension
 {
-    private static readonly ConcurrentDictionary<Type, ObjectFactory> FactoryCache = [];
 
     /// <param name="provider">Service provider.</param>
     extension(IServiceProvider provider)
@@ -152,13 +151,5 @@ public static class ServiceProviderExtension
         ///     <para xml:lang="zh">包装已解析服务的 <see cref="Owned{T}" />。调用者必须释放它。</para>
         /// </returns>
         public Owned<T> ResolveOwned<T>() where T : notnull => OwnedFactory.Create<T>(provider);
-
-        internal object CreateInstance(Type implementationType)
-        {
-            ArgumentNullException.ThrowIfNull(implementationType);
-            var factory = FactoryCache.GetOrAdd(implementationType,
-                static t => ActivatorUtilities.CreateFactory(t, Type.EmptyTypes));
-            return factory(provider, null);
-        }
     }
 }

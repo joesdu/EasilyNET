@@ -1,6 +1,3 @@
-using System.Text.Json;
-using System.Text.Json.Serialization;
-
 // ReSharper disable UnusedMember.Global
 // ReSharper disable UnusedType.Global
 
@@ -23,29 +20,8 @@ namespace EasilyNET.WebCore.JsonConverters;
 ///  ]]>
 ///  </code>
 /// </example>
-public sealed class BoolJsonConverter : JsonConverter<bool?>
-{
-    /// <inheritdoc />
-    public override bool? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-        reader.TokenType switch
-        {
-            JsonTokenType.True or JsonTokenType.False => reader.GetBoolean(),
-            JsonTokenType.Null                        => null,
-            JsonTokenType.String                      => bool.TryParse(reader.GetString(), out var result) ? result : null,
-            JsonTokenType.Number                      => reader.GetDouble() != 0,
-            _                                         => throw new JsonException($"unprocessed token type {reader.TokenType}")
-        };
-
-    /// <inheritdoc />
-    public override void Write(Utf8JsonWriter writer, bool? value, JsonSerializerOptions options)
-    {
-        if (value.HasValue)
-        {
-            writer.WriteBooleanValue(value.Value);
-        }
-        else
-        {
-            writer.WriteNullValue();
-        }
-    }
-}
+/// <remarks>
+///     <para xml:lang="en">Handles both <c>bool</c> and <c>bool?</c>. Malformed input raises <see cref="System.Text.Json.JsonException" /> (HTTP 400 in ASP.NET Core) instead of silently becoming null.</para>
+///     <para xml:lang="zh">同时处理 <c>bool</c> 与 <c>bool?</c>。非法输入抛出 <see cref="System.Text.Json.JsonException" />(在 ASP.NET Core 中表现为 400),不再静默变为 null。</para>
+/// </remarks>
+public sealed class BoolJsonConverter() : ValueAndNullableJsonConverterFactory<bool>(new BoolValueConverter());

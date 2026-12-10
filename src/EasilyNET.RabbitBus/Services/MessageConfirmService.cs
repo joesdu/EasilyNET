@@ -2,8 +2,6 @@ using EasilyNET.RabbitBus.Abstractions;
 using EasilyNET.RabbitBus.Configs;
 using EasilyNET.RabbitBus.Manager;
 using EasilyNET.RabbitBus.Metrics;
-using EasilyNET.RabbitBus.Utilities;
-using EasilyNET.RabbitBus.Core.Abstraction;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -11,112 +9,76 @@ using Microsoft.Extensions.Options;
 namespace EasilyNET.RabbitBus.Services;
 
 /// <summary>
-/// 消息确认管理器，负责消息确认和重试逻辑
+/// 消息重试服务: 按计划时间重新发布失败的消息,超过最大重试次数后写入死信。
 /// </summary>
-internal sealed class MessageConfirmService(EventPublisher eventPublisher, IBus iBus, ILogger<MessageConfirmService> logger, IOptionsMonitor<RabbitConfig> options, IDeadLetterStore deadLetterStore) : BackgroundService
+/// <remarks>
+/// 重新发布通过 <see cref="EventPublisher.RepublishAsync" /> 进行,重试次数随消息携带;
+/// 再次失败时由发布管道自行转入重试队列,本服务不再重复调度。
+/// </remarks>
+internal sealed class MessageConfirmService(EventPublisher eventPublisher, ILogger<MessageConfirmService> logger, IOptionsMonitor<RabbitConfig> options, IDeadLetterStore deadLetterStore) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var retryReader = eventPublisher.RetryMessageReader;
-
-        // 使用 Channel 的异步枚举模式
-        await foreach (var msg in retryReader.ReadAllAsync(stoppingToken))
+        try
         {
-            try
+            await foreach (var msg in retryReader.ReadAllAsync(stoppingToken).ConfigureAwait(false))
             {
-                var now = DateTime.UtcNow;
-
-                // 如果还没到重试时间，延迟后重新入队
-                if (msg.NextRetryTime > now)
+                try
                 {
-                    var delay = msg.NextRetryTime - now;
-                    if (delay.TotalMilliseconds > 0)
+                    // 还没到重试时间则等待。Channel<T> 没有"放回队首"的语义,就地等待即可
+                    var delay = msg.NextRetryTime - DateTime.UtcNow;
+                    if (delay > TimeSpan.Zero)
                     {
                         await Task.Delay(delay, stoppingToken).ConfigureAwait(false);
                     }
-                    // 延迟完成后直接继续处理本条消息即可。
-                    // Channel<T> 没有“放回队列头部”的语义，且重新入队会引入额外调度/循环。
+                    var maxRetries = options.Get(Constant.OptionName).RetryCount;
+                    if (msg.RetryCount > maxRetries)
+                    {
+                        await DeadLetterAsync(msg, maxRetries, stoppingToken).ConfigureAwait(false);
+                        continue;
+                    }
+                    await eventPublisher.RepublishAsync(msg, stoppingToken).ConfigureAwait(false);
                 }
-
-                // 处理重试消息
-                var rabbitCfg = options.Get(Constant.OptionName);
-                var maxRetries = rabbitCfg.RetryCount;
-                if (msg.RetryCount > maxRetries)
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
-                    // 超过最大重试次数，写入死信
-                    RabbitBusMetrics.PublishDiscarded.Add(1);
-                    RabbitBusMetrics.DeadLettered.Add(1);
-                    try
-                    {
-                        await deadLetterStore.StoreAsync(new DeadLetterMessage(msg.Event.GetType().Name,
-                                msg.Event.EventId,
-                                DateTime.UtcNow,
-                                msg.RetryCount,
-                                msg.Event),
-                            stoppingToken).ConfigureAwait(false);
-                    }
-                    catch (Exception dlEx)
-                    {
-                        if (logger.IsEnabled(LogLevel.Error))
-                        {
-                            logger.LogError(dlEx, "Failed to store dead-letter message {EventType} ID {EventId}",
-                                msg.Event.GetType().Name, msg.Event.EventId);
-                        }
-                    }
-                    if (logger.IsEnabled(LogLevel.Warning))
-                    {
-                        logger.LogWarning("Discarding message {EventType} ID {EventId} after {RetryCount} retries (limit {Limit})",
-                            msg.Event.GetType().Name, msg.Event.EventId, msg.RetryCount, maxRetries);
-                    }
-                    continue;
-                }
-
-                // 重试发布消息
-                try
-                {
-                    var eventType = msg.Event.GetType();
-                    if (msg.DeliverAtUtc is { } deliverAt)
-                    {
-                        // 延迟消息按剩余时间重投，保持原定的投递时刻；已过期则立即发布
-                        var remaining = deliverAt - DateTime.UtcNow;
-                        await iBus.PublishDelayed(msg.Event, eventType, remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero, msg.RoutingKey, msg.Priority, cancellationToken: stoppingToken).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await iBus.Publish(msg.Event, eventType, msg.RoutingKey, msg.Priority, cancellationToken: stoppingToken).ConfigureAwait(false);
-                    }
-                    RabbitBusMetrics.PublishRetried.Add(1);
+                    break;
                 }
                 catch (Exception ex)
                 {
+                    // 只可能是入队前的失败(例如序列化异常): 这类错误重试无意义,直接写入死信,避免消息静默丢失
                     if (logger.IsEnabled(LogLevel.Error))
                     {
-                        logger.LogError(ex, "Retry failed for {EventType} ID {EventId} attempt {Attempt}",
-                            msg.Event.GetType().Name, msg.Event.EventId, msg.RetryCount);
+                        logger.LogError(ex, "Failed to re-enqueue retry message {EventType} ID {EventId}; dead-lettering it", msg.Event.GetType().Name, msg.Event.EventId);
                     }
-                    // 重新调度重试
-                    var next = DateTime.UtcNow + BackoffUtility.Exponential(msg.RetryCount, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30));
-                    await eventPublisher.EnqueueRetryAsync(msg with
-                    {
-                        RetryCount = msg.RetryCount + 1,
-                        NextRetryTime = next
-                    }, stoppingToken).ConfigureAwait(false);
-                    RabbitBusMetrics.RetryEnqueued.Add(1);
+                    await DeadLetterAsync(msg, options.Get(Constant.OptionName).RetryCount, stoppingToken).ConfigureAwait(false);
                 }
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // 宿主关闭
+        }
+    }
+
+    private async Task DeadLetterAsync(RetryMessage msg, int maxRetries, CancellationToken ct)
+    {
+        RabbitBusMetrics.PublishDiscarded.Add(1);
+        RabbitBusMetrics.DeadLettered.Add(1);
+        try
+        {
+            await deadLetterStore.StoreAsync(new DeadLetterMessage(msg.Event.GetType().Name, msg.Event.EventId, DateTime.UtcNow, msg.RetryCount, msg.Event), ct).ConfigureAwait(false);
+        }
+        catch (Exception dlEx) when (dlEx is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            if (logger.IsEnabled(LogLevel.Error))
             {
-                break;
+                logger.LogError(dlEx, "Failed to store dead-letter message {EventType} ID {EventId}", msg.Event.GetType().Name, msg.Event.EventId);
             }
-            catch (Exception ex)
-            {
-                if (logger.IsEnabled(LogLevel.Error))
-                {
-                    logger.LogError(ex, "Unexpected error processing retry message {EventType} ID {EventId}",
-                        msg.Event.GetType().Name, msg.Event.EventId);
-                }
-                await Task.Delay(2000, stoppingToken).ConfigureAwait(false);
-            }
+        }
+        if (logger.IsEnabled(LogLevel.Warning))
+        {
+            logger.LogWarning("Dead-lettered message {EventType} ID {EventId} after {RetryCount} retries (limit {Limit})", msg.Event.GetType().Name, msg.Event.EventId, msg.RetryCount, maxRetries);
         }
     }
 }

@@ -16,7 +16,9 @@ internal sealed class WebSocketSession : IWebSocketSession
     private readonly ConcurrentDictionary<string, object?> _items = new();
     private readonly ILogger _logger;
     private readonly WebSocketSessionOptions _options;
+    private readonly SemaphoreSlim _receiveBudgetSignal = new(0, int.MaxValue);
     private readonly Channel<WebSocketMessage> _receiveChannel;
+    private long _queuedReceiveBytes;
     private readonly Channel<WebSocketMessage> _sendChannel;
     private readonly System.Net.WebSockets.WebSocket _socket;
 
@@ -119,36 +121,41 @@ internal sealed class WebSocketSession : IWebSocketSession
 
     public async Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken = default)
     {
-        // First, signal cancellation so any background loops can observe it and stop.
+        // 必须先完成关闭握手,再取消后台循环:
+        // 接收循环通常正挂起在 ReceiveAsync(token) 上,先取消会直接中止(Abort)套接字,
+        // 关闭帧发不出去,客户端只能看到 1006 异常断开,而不是这里指定的状态码与原因.
         try
         {
-            await _cts.CancelAsync().ConfigureAwait(false);
-        }
-        catch (ObjectDisposedException)
-        {
-            // Ignore: the CTS has already been disposed.
-        }
-        // Then, attempt to close the WebSocket if it is in a state where closing makes sense.
-        if (_socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
-        {
-            try
+            if (_socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
             {
                 // CloseAsync 会等待对端的关闭确认；对不响应的客户端必须设置超时，否则可能无限挂起。
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeoutCts.CancelAfter(_options.CloseTimeout);
                 await _socket.CloseAsync(closeStatus, statusDescription, timeoutCts.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Ignore: the close handshake timed out.
+        }
+        catch (WebSocketException)
+        {
+            // Ignore: the socket may have been closed or aborted concurrently.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Ignore: the socket was disposed concurrently.
+        }
+        finally
+        {
+            // 握手结束(或超时/失败)后再通知后台循环停止
+            try
             {
-                // Ignore: the close handshake timed out.
-            }
-            catch (WebSocketException)
-            {
-                // Ignore: the socket may have been closed or aborted concurrently.
+                await _cts.CancelAsync().ConfigureAwait(false);
             }
             catch (ObjectDisposedException)
             {
-                // Ignore: the socket was disposed concurrently.
+                // Ignore: the CTS has already been disposed.
             }
         }
     }
@@ -198,6 +205,13 @@ internal sealed class WebSocketSession : IWebSocketSession
             dispatchTask = DispatchLoopAsync(token);
             receiveTask = ReceiveLoopAsync(token);
             await Task.WhenAny(sendTask, receiveTask, dispatchTask).ConfigureAwait(false);
+            // 接收循环先结束(对端正常关闭等)时,队列中可能还有已接收但尚未分发的消息.
+            // 先完成接收通道并给分发循环一段有限时间排空,否则这些消息会在下面取消时被静默丢弃.
+            if (receiveTask.IsCompleted && !dispatchTask.IsCompleted && !token.IsCancellationRequested)
+            {
+                _receiveChannel.Writer.TryComplete();
+                await Task.WhenAny(dispatchTask, Task.Delay(_options.CloseTimeout, token)).ConfigureAwait(false);
+            }
         }
         catch (Exception ex)
         {
@@ -257,6 +271,7 @@ internal sealed class WebSocketSession : IWebSocketSession
             }
             _socket.Dispose();
             _cts.Dispose();
+            _receiveBudgetSignal.Dispose();
         }
     }
 
@@ -324,6 +339,8 @@ internal sealed class WebSocketSession : IWebSocketSession
                     data = ms.ToArray();
                 }
 
+                // 按字节限流: 待分发的消息总字节超过上限时暂停读取(TCP 背压),避免慢处理器让单个连接缓冲数 GB 数据
+                await WaitForReceiveBudgetAsync(data.Length, token).ConfigureAwait(false);
                 // 入队给分发循环处理；队列满时此处产生背压。data 为独立的托管数组，无池化生命周期约束。
                 await _receiveChannel.Writer.WriteAsync(new(data, result.MessageType, true), token).ConfigureAwait(false);
             }
@@ -378,6 +395,7 @@ internal sealed class WebSocketSession : IWebSocketSession
             {
                 while (!token.IsCancellationRequested && _receiveChannel.Reader.TryRead(out var message))
                 {
+                    ReleaseReceiveBudget(message.Data.Length);
                     try
                     {
                         await _handler.OnMessageAsync(this, message).ConfigureAwait(false);
@@ -392,6 +410,64 @@ internal sealed class WebSocketSession : IWebSocketSession
         catch (OperationCanceledException)
         {
             // 取消是正常行为
+        }
+    }
+
+    /// <summary>
+    /// 发送单条消息并施加 <see cref="WebSocketSessionOptions.SendTimeout" />。
+    /// 超时意味着对端已不再读取(慢消费者):中止套接字,使发送循环退出、发送通道关闭,
+    /// 从而释放所有阻塞在该会话已满队列上的写入方(包括广播),而不是无限期挂起。
+    /// </summary>
+    private async Task SendWithTimeoutAsync(WebSocketMessage message, CancellationToken token)
+    {
+        if (_options.SendTimeout is not { } timeout || timeout <= TimeSpan.Zero || timeout == Timeout.InfiniteTimeSpan)
+        {
+            await _socket.SendAsync(message.Data, message.MessageType, message.EndOfMessage, token).ConfigureAwait(false);
+            return;
+        }
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeoutCts.CancelAfter(timeout);
+        try
+        {
+            await _socket.SendAsync(message.Data, message.MessageType, message.EndOfMessage, timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                _logger.LogWarning("[WebSocketSession:{Id}] Send did not complete within {Timeout}; aborting slow connection", Id, timeout);
+            }
+            _socket.Abort();
+            throw new TimeoutException($"WebSocket send did not complete within {timeout}.");
+        }
+    }
+
+    private async Task WaitForReceiveBudgetAsync(int size, CancellationToken token)
+    {
+        var max = _options.MaxBufferedReceiveBytes;
+        if (max <= 0)
+        {
+            return;
+        }
+        // 队列为空时总是放行,保证单条超过预算的消息也能被处理
+        while (Interlocked.Read(ref _queuedReceiveBytes) > 0 && Interlocked.Read(ref _queuedReceiveBytes) + size > max)
+        {
+            await _receiveBudgetSignal.WaitAsync(token).ConfigureAwait(false);
+        }
+        Interlocked.Add(ref _queuedReceiveBytes, size);
+    }
+
+    private void ReleaseReceiveBudget(int size)
+    {
+        if (_options.MaxBufferedReceiveBytes <= 0)
+        {
+            return;
+        }
+        Interlocked.Add(ref _queuedReceiveBytes, -size);
+        // 只在无剩余信号时释放,避免信号量计数无限累积;接收循环醒来后会重新检查条件
+        if (_receiveBudgetSignal.CurrentCount == 0)
+        {
+            _receiveBudgetSignal.Release();
         }
     }
 
@@ -415,7 +491,7 @@ internal sealed class WebSocketSession : IWebSocketSession
                         try
                         {
                             // SendLoop 是唯一的发送者，无需加锁
-                            await _socket.SendAsync(message.Data, message.MessageType, message.EndOfMessage, token).ConfigureAwait(false);
+                            await SendWithTimeoutAsync(message, token).ConfigureAwait(false);
                             message.CompletionSource?.TrySetResult(true);
                         }
                         catch (Exception ex)

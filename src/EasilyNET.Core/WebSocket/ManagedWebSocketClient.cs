@@ -107,6 +107,25 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
             return;
         }
 
+        // 0. 先尽力发送关闭帧: 下面取消令牌会中止挂起中的 ReceiveAsync 并使套接字进入 Aborted,之后再也发不出关闭帧
+        var currentSession = Volatile.Read(ref _session);
+        if (currentSession is not null)
+        {
+            currentSession.DiscardPendingMessages = true;
+            if (currentSession.Socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                try
+                {
+                    using var closeTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    await currentSession.Socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Disposing", closeTimeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ObjectDisposedException)
+                {
+                    Debug.WriteLine($"[ManagedWebSocketClient] Dispose close error: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+        }
+
         // 1. Signal all background loops to stop
         await _disposeCts.CancelAsync().ConfigureAwait(false);
         await CancelConnectionAsync().ConfigureAwait(false);
@@ -183,6 +202,8 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
             }
 
             // 4. Fail any remaining queued sends
+            // 先完成发送通道: 否则与 Dispose 竞争的发送可能在清理之后才入队,再无人读取,调用方的 await 将永久挂起
+            _sendChannel.Writer.TryComplete();
             FailPendingSends(new ObjectDisposedException(nameof(ManagedWebSocketClient)));
         }
         finally
@@ -347,21 +368,29 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
                 return;
             }
             closingStateChanged = TryUpdateState(WebSocketClientState.Closing);
-            await CancelConnectionAsync().ConfigureAwait(false);
-            if (_session is not null)
+            var session = _session;
+            if (session is not null)
             {
-                if (_session.Socket.State is WebSocketState.Open or WebSocketState.CloseReceived or WebSocketState.CloseSent)
+                // 用户主动断开: Closed 会在本方法末尾立即触发,尚未投递的消息直接丢弃
+                session.DiscardPendingMessages = true;
+                // 必须在取消会话令牌之前完成关闭握手: 接收循环通常挂起在 ReceiveAsync(token) 上,
+                // 先取消会中止(Abort)套接字,关闭帧发不出去,服务端只能看到 1006 异常断开
+                if (session.Socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
                 {
                     try
                     {
-                        await _session.Socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Client disconnecting", timeoutCts.Token).ConfigureAwait(false);
+                        await session.Socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Client disconnecting", timeoutCts.Token).ConfigureAwait(false);
                     }
-                    catch (Exception)
+                    catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ObjectDisposedException)
                     {
-                        // Ignore errors during close
+                        Debug.WriteLine($"[ManagedWebSocketClient] Disconnect close error: {ex.GetType().Name}: {ex.Message}");
                     }
                 }
-                _session.Dispose();
+            }
+            await CancelConnectionAsync().ConfigureAwait(false);
+            if (session is not null)
+            {
+                session.Dispose();
                 _session = null;
             }
             disconnectedStateChanged = TryUpdateState(WebSocketClientState.Disconnected);
@@ -399,13 +428,13 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
 
     private async Task SendAsyncInternal(ReadOnlyMemory<byte> message, WebSocketMessageType messageType, bool endOfMessage, byte[]? rentedArray, CancellationToken cancellationToken)
     {
-        ObjectDisposedException.ThrowIf(IsDisposed, typeof(ManagedWebSocketClient));
-        if (State != WebSocketClientState.Connected)
+        if (IsDisposed || State != WebSocketClientState.Connected)
         {
             if (rentedArray != null)
             {
                 ArrayPool<byte>.Shared.Return(rentedArray);
             }
+            ObjectDisposedException.ThrowIf(IsDisposed, typeof(ManagedWebSocketClient));
             throw new InvalidOperationException("Client is not connected.");
         }
         // Only allocate TCS when the caller will actually await it; avoids a heap allocation
@@ -416,11 +445,16 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
         {
             await _sendChannel.Writer.WriteAsync(msg, cancellationToken).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
             if (rentedArray != null)
             {
                 ArrayPool<byte>.Shared.Return(rentedArray);
+            }
+            if (ex is ChannelClosedException)
+            {
+                // 发送通道仅在 DisposeAsync 中完成
+                throw new ObjectDisposedException(nameof(ManagedWebSocketClient));
             }
             throw;
         }
@@ -506,7 +540,7 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
                 throw new OperationCanceledException("Connection attempt aborted inside ConfigureWebSocket callback.");
             }
             using var timeoutCts = new CancellationTokenSource(Options.ConnectionTimeout);
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(session.Token, timeoutCts.Token);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(session.Token, timeoutCts.Token, cancellationToken);
             // Validate ServerUri on every connect/reconnect to avoid NullReferenceException if it was reset.
             var serverUri = Options.ServerUri ?? throw new InvalidOperationException("WebSocket connection failed because Options.ServerUri is null. Ensure ManagedWebSocketClientOptions.ServerUri is configured before connecting or reconnecting.");
             await session.Socket.ConnectAsync(serverUri, linkedCts.Token).ConfigureAwait(false);
@@ -748,11 +782,22 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
             {
                 while (!token.IsCancellationRequested && _receiveChannel.Reader.TryRead(out var envelope))
                 {
-                    var args = envelope.Args;
+                    if (envelope.Closed is { } closed)
+                    {
+                        // 关闭标记: 此前排队的该连接消息都已投递,现在触发 Closed
+                        OnClosed(closed);
+                        continue;
+                    }
+                    if (envelope.Args is not { } args)
+                    {
+                        continue;
+                    }
                     try
                     {
-                        // 门禁：消息所属连接已不是当前活动连接（已断开/重连），或客户端已释放 → 丢弃不投递。
-                        if (IsDisposed || !IsCurrentSession(envelope.Session))
+                        // 门禁: 客户端已释放,或用户主动断开(随后立即触发 Closed)时丢弃。
+                        // 连接被服务端关闭或进入重连时不丢弃: 这些消息在断开前就已收到,按 FIFO 先于 Closed 和新连接的消息投递。
+                        // (旧实现只要连接不再是"当前连接"就丢弃,服务端紧跟 Close 帧发出的最后几条消息几乎总会丢失)
+                        if (IsDisposed || envelope.Session is { DiscardPendingMessages: true })
                         {
                             continue;
                         }
@@ -787,7 +832,7 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
     {
         while (_receiveChannel.Reader.TryRead(out var envelope))
         {
-            envelope.Args.Dispose();
+            envelope.Args?.Dispose();
         }
     }
 
@@ -858,7 +903,7 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
         if (!shouldReconnect)
         {
             await DisposeSessionIfCurrentAsync(session).ConfigureAwait(false);
-            OnClosed(new(closeStatus, closeStatusDescription ?? exception?.Message, false));
+            await RaiseClosedAfterPendingMessagesAsync(new(closeStatus, closeStatusDescription ?? exception?.Message, false), session).ConfigureAwait(false);
             return;
         }
         await ReconnectAsync().ConfigureAwait(false);
@@ -959,7 +1004,23 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
         await DisposeCurrentSessionAsync().ConfigureAwait(false);
         SetState(WebSocketClientState.Disconnected);
         FailPendingSends(new OperationCanceledException("Failed to reconnect after maximum attempts."));
-        OnClosed(new(null, "Failed to reconnect after maximum attempts", false));
+        await RaiseClosedAfterPendingMessagesAsync(new(null, "Failed to reconnect after maximum attempts", false), null).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 把 Closed 事件作为标记排入接收队列,使其在该连接已接收的消息全部投递之后才触发
+    /// </summary>
+    private async Task RaiseClosedAfterPendingMessagesAsync(WebSocketClosedEventArgs closed, ConnectionSession? session)
+    {
+        try
+        {
+            await _receiveChannel.Writer.WriteAsync(new(null, session, closed), _disposeCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ChannelClosedException or ObjectDisposedException)
+        {
+            // 客户端正在释放,分发循环不会再运行: 直接触发,保证调用方仍能收到 Closed
+            OnClosed(closed);
+        }
     }
 
     /// <summary>
@@ -1111,7 +1172,12 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
         CancellationTokenSource? cts = null;
         try
         {
-            cts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token, cancellationToken);
+            // 会话生命周期只绑定到客户端的释放令牌,不能绑定调用方传入 ConnectAsync 的令牌:
+            // 调用方常用带超时的令牌控制"连接阶段"(如 5 秒超时),若把它链接进会话,
+            // 连接成功后令牌到期会静默取消接收循环 —— 不触发 Closed、不重连,状态却仍是 Connected。
+            // 调用方令牌仅作用于连接阶段,见 StartConnectionAsync。
+            _ = cancellationToken;
+            cts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
             return new(socket, cts);
         }
         catch
@@ -1256,7 +1322,11 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
     /// <summary>
     /// 接收队列中的消息信封：携带消息事件参数及其所属连接，供分发循环判定消息归属。
     /// </summary>
-    private readonly record struct ReceivedEnvelope(WebSocketMessageReceivedEventArgs Args, ConnectionSession Session);
+    /// <summary>
+    /// 接收队列中的条目: 普通消息(Args 非空),或"连接已关闭"标记(Closed 非空)。
+    /// 关闭事件经由同一队列排在已接收的消息之后触发,保证最后几条消息先于 Closed 投递,且 Closed 仍是该连接的最后一个回调。
+    /// </summary>
+    private readonly record struct ReceivedEnvelope(WebSocketMessageReceivedEventArgs? Args, ConnectionSession? Session, WebSocketClosedEventArgs? Closed = null);
 
     private sealed class ConnectionSession(ClientWebSocket socket, CancellationTokenSource cancellationSource) : IDisposable
     {
@@ -1265,6 +1335,15 @@ public sealed class ManagedWebSocketClient : IAsyncDisposable
         public ClientWebSocket Socket { get; } = socket;
 
         public CancellationToken Token => CancellationSource.Token;
+
+        /// <summary>
+        /// 为 true 时丢弃该连接尚未投递的消息(用户主动断开时设置,随后立即触发 Closed)
+        /// </summary>
+        public bool DiscardPendingMessages
+        {
+            get => Volatile.Read(ref field);
+            set => Volatile.Write(ref field, value);
+        }
 
         public void Dispose()
         {

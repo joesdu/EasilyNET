@@ -90,4 +90,18 @@ public sealed class TimeSeriesCollectionAttribute : Attribute
     ///     <para xml:lang="zh">可选。通过指定文档过期后的秒数，启用自动删除时间序列集合中文档的功能。MongoDB 自动删除过期文档。请参阅设置自动删除时间序列集合 (TTL)，获取更多信息。</para>
     /// </summary>
     public double ExpireAfter { get; set; } = -1;
-}
+
+    /// <summary>
+    ///     <para xml:lang="en">
+    ///     Optional. The <c>MongoContext</c> type this definition belongs to; it is then applied only to that context's database.
+    ///     When not set, the entity belongs to the context that declares an <c>IMongoCollection&lt;TEntity&gt;</c> property for it; if no context declares it
+    ///     and exactly one context is registered, that context is used. With several contexts and no declaration, the definition is skipped with a warning.
+    ///     </para>
+    ///     <para xml:lang="zh">
+    ///     可选。该定义所属的 <c>MongoContext</c> 类型,设置后只会应用到该上下文的数据库。
+    ///     未设置时,归属于声明了 <c>IMongoCollection&lt;TEntity&gt;</c> 属性的上下文;若没有上下文声明且只注册了一个上下文,则归该上下文;
+    ///     注册了多个上下文又无法确定归属时,跳过并记录警告。
+    ///     </para>
+    /// </summary>
+    public Type? ContextType { get; set; }
+}

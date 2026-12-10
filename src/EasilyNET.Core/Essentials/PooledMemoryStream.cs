@@ -654,7 +654,13 @@ public sealed class PooledMemoryStream : Stream, IEnumerable<byte>
     {
         if (required > _data.Length)
         {
-            var newCapacity = (int)Math.Max(required, _data.Length * OverExpansionFactor);
+            if (required > Array.MaxLength)
+            {
+                throw new IOException("Stream was too long.");
+            }
+            // 全程使用整数运算: 若经由 float 计算,超过 2^24 的长度会被舍入(可能小于 required),随后的拷贝会越界失败
+            var expanded = (long)(_data.Length * (double)OverExpansionFactor);
+            var newCapacity = (int)Math.Min(Math.Max(required, expanded), Array.MaxLength);
             SetCapacity(newCapacity);
         }
         // When writing past the current logical end (e.g. after Seek beyond length), zero the skipped

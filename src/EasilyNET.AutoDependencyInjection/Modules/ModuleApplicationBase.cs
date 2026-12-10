@@ -164,12 +164,13 @@ internal class ModuleApplicationBase : IModuleApplication
         }
         catch (Exception ex)
         {
-            // Log the error but don't break other modules
-            if (logger.IsEnabled(LogLevel.Warning))
+            // 模块创建失败属于启动期配置错误,必须显式失败:
+            // 引导阶段的 logger 通常是 NullLogger,静默跳过会导致该模块的服务/中间件缺失,问题要到运行期才以无关的错误暴露.
+            if (logger.IsEnabled(LogLevel.Error))
             {
-                logger.LogWarning(ex, "Failed to create module {ModuleType}", moduleType.FullName);
+                logger.LogError(ex, "Failed to create module {ModuleType}", moduleType.FullName);
             }
-            return null;
+            throw new InvalidOperationException($"Failed to create module '{moduleType.FullName}'. See inner exception for details.", ex);
         }
     }
 

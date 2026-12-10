@@ -39,6 +39,8 @@ public sealed class RabbitBusBuilder
         Config.VirtualHost = factory.VirtualHost;
         Config.Port = factory.Port;
         Config.ConnectionString = factory.Uri;
+        // 保留委托本身: 上面只复制了少数字段,Ssl、心跳、认证机制等设置需在创建真正的 ConnectionFactory 时重新应用
+        Config.ConnectionFactoryConfigurator = configure;
         return this;
     }
 
@@ -396,6 +398,7 @@ public sealed class RabbitBusBuilder
         EventRegistry.Configure<TEvent>(config =>
         {
             config.Qos.PrefetchCount = prefetchCount;
+            config.Qos.IsConfigured = true;
             config.Qos.PrefetchSize = prefetchSize;
             config.Qos.Global = global;
         });
@@ -589,6 +592,7 @@ public sealed class RabbitBusBuilder
             _builder.EventRegistry.Configure<TEvent>(config =>
             {
                 config.Qos.PrefetchCount = prefetchCount;
+                config.Qos.IsConfigured = true;
                 config.Qos.PrefetchSize = prefetchSize;
                 config.Qos.Global = global;
             });
@@ -850,4 +854,4 @@ public sealed class RabbitBusBuilder
             return this;
         }
     }
-}
+}

@@ -1,6 +1,7 @@
 using System.Reflection;
 using EasilyNET.Core.Misc;
 using EasilyNET.Mongo.Core;
+using EasilyNET.Mongo.Helpers;
 using EasilyNET.Mongo.Core.Attributes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -67,7 +68,7 @@ internal sealed class CappedCollectionBackgroundService<T>(IServiceProvider serv
         {
             ct.ThrowIfCancellationRequested();
             var attribute = type.GetCustomAttribute<CappedCollectionAttribute>(false);
-            if (attribute is null)
+            if (attribute is null || !IsOwnedByContext(type, attribute.ContextType))
             {
                 continue;
             }
@@ -99,13 +100,13 @@ internal sealed class CappedCollectionBackgroundService<T>(IServiceProvider serv
                 {
                     Capped = true,
                     MaxSize = attribute.MaxSize,
-                    MaxDocuments = attribute.MaxDocuments
+                    MaxDocuments = attribute.MaxDocuments > 0 ? attribute.MaxDocuments : null
                 };
                 await db.CreateCollectionAsync(collectionName, options, ct).ConfigureAwait(false);
                 if (logger.IsEnabled(LogLevel.Information))
                 {
                     logger.LogInformation("Successfully created capped collection: {CollectionName} (MaxSize={MaxSize}, MaxDocuments={MaxDocuments}).",
-                        collectionName, attribute.MaxSize, attribute.MaxDocuments?.ToString() ?? "unlimited");
+                        collectionName, attribute.MaxSize, (attribute.MaxDocuments > 0 ? attribute.MaxDocuments.ToString() : "unlimited"));
                 }
                 existingCollections.Add(collectionName);
             }
@@ -124,6 +125,27 @@ internal sealed class CappedCollectionBackgroundService<T>(IServiceProvider serv
                     logger.LogError(ex, "Failed to create capped collection: {CollectionName}", collectionName);
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// 只处理属于当前上下文 <typeparamref name="T" /> 的实体,避免多上下文时在每个数据库里都创建一份固定集合
+    /// </summary>
+    private bool IsOwnedByContext(Type entityType, Type? declaredContext)
+    {
+        switch (MongoContextEntityMap.Resolve(entityType, declaredContext, typeof(T)))
+        {
+            case EntityOwnership.Owned:
+                return true;
+            case EntityOwnership.Ambiguous:
+                if (logger.IsEnabled(LogLevel.Warning))
+                {
+                    logger.LogWarning("Capped collection definition on {EntityType} is skipped for {Context}: several MongoContexts are registered and none declares an IMongoCollection<{EntityType}> property. Set CappedCollectionAttribute.ContextType to choose the context.",
+                        entityType.Name, typeof(T).Name, entityType.Name);
+                }
+                return false;
+            default:
+                return false;
         }
     }
 
@@ -148,7 +170,7 @@ internal sealed class CappedCollectionBackgroundService<T>(IServiceProvider serv
                 if (logger.IsEnabled(LogLevel.Warning))
                 {
                     logger.LogWarning("Collection {CollectionName} already exists but options metadata is unavailable. Expected capped settings: MaxSize={MaxSize}, MaxDocuments={MaxDocuments}.",
-                        collectionName, attribute.MaxSize, attribute.MaxDocuments?.ToString() ?? "unlimited");
+                        collectionName, attribute.MaxSize, (attribute.MaxDocuments > 0 ? attribute.MaxDocuments.ToString() : "unlimited"));
                 }
                 return;
             }
@@ -171,15 +193,15 @@ internal sealed class CappedCollectionBackgroundService<T>(IServiceProvider serv
                 {
                     mismatches.Add($"maxSize mismatch (existing={existingMaxSize}, expected={attribute.MaxSize})");
                 }
-                if (attribute.MaxDocuments.HasValue)
+                if (attribute.MaxDocuments > 0)
                 {
                     if (!hasMaxDocuments)
                     {
                         mismatches.Add("existing maxDocuments is unavailable");
                     }
-                    else if (existingMaxDocuments != attribute.MaxDocuments.Value)
+                    else if (existingMaxDocuments != attribute.MaxDocuments)
                     {
-                        mismatches.Add($"maxDocuments mismatch (existing={existingMaxDocuments}, expected={attribute.MaxDocuments.Value})");
+                        mismatches.Add($"maxDocuments mismatch (existing={existingMaxDocuments}, expected={attribute.MaxDocuments})");
                     }
                 }
                 else if (hasMaxDocuments)
@@ -207,7 +229,7 @@ internal sealed class CappedCollectionBackgroundService<T>(IServiceProvider serv
             {
                 logger.LogWarning(ex,
                     "Collection {CollectionName} already exists, but failed to inspect capped settings. Expected MaxSize={MaxSize}, MaxDocuments={MaxDocuments}.",
-                    collectionName, attribute.MaxSize, attribute.MaxDocuments?.ToString() ?? "unlimited");
+                    collectionName, attribute.MaxSize, (attribute.MaxDocuments > 0 ? attribute.MaxDocuments.ToString() : "unlimited"));
             }
         }
     }

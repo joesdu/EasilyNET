@@ -5,6 +5,7 @@ using System.Net;
 using System.Reflection;
 using EasilyNET.Mongo.ConsoleDebug.Options;
 using MongoDB.Bson;
+using MongoDB.Bson.IO;
 using MongoDB.Driver.Core.Events;
 
 // ReSharper disable UnusedMember.Local
@@ -17,6 +18,8 @@ namespace EasilyNET.Mongo.ConsoleDebug.Subscribers;
 /// </summary>
 public sealed class ActivityEventDiagnosticsSubscriber : IEventSubscriber
 {
+    private static readonly JsonWriterSettings IndentedJson = new() { Indent = true };
+
     private const string ActivityName = "MongoDB.Driver.Core.Events.Command";
 
     private static readonly AssemblyName AssemblyName = typeof(ActivityEventConsoleDebugSubscriber).Assembly.GetName();
@@ -76,17 +79,17 @@ public sealed class ActivityEventDiagnosticsSubscriber : IEventSubscriber
         return !_options.ExcludeGridFSChunks || commandName != "insert" || !collectionName.EndsWith(".chunks", StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>
-    ///     <para xml:lang="en">Truncate command text if it exceeds the maximum length</para>
-    ///     <para xml:lang="zh">如果命令文本超过最大长度则截断</para>
-    /// </summary>
-    private string TruncateCommandText(string commandText)
+    private static string? ResolveCollectionName(BsonDocument command, string commandName)
     {
-        if (_options.MaxCommandTextLength > 0 && commandText.Length > _options.MaxCommandTextLength)
+        if (commandName == "getMore")
         {
-            return string.Concat(commandText.AsSpan(0, _options.MaxCommandTextLength), "\n... [truncated]");
+            return command.TryGetValue("collection", out var getMoreCollection) && getMoreCollection.IsString ? getMoreCollection.AsString : null;
         }
-        return commandText;
+        if (!CommonExtensions.CommandsWithCollectionNameAsValue.Contains(commandName))
+        {
+            return null;
+        }
+        return command.TryGetValue(commandName, out var value) && value.IsString ? value.AsString : null;
     }
 
     /// <summary>
@@ -129,20 +132,25 @@ public sealed class ActivityEventDiagnosticsSubscriber : IEventSubscriber
             return;
         }
         var databaseName = @event.DatabaseNamespace?.DatabaseName;
-        var collName = @event.Command.Elements.First(c => c.Name == @event.CommandName).Value.ToString() ?? "N/A";
+        // 只有部分命令的首元素值是集合名;getMore 的首元素是游标 ID、hello/ping 等是 1。
+        // 直接使用首元素值会让 span 名称与 db.collection.name 产生无界基数(如 "getMore 7234987239847"),污染追踪后端的索引
+        var collName = ResolveCollectionName(@event.Command, @event.CommandName);
         // https://github.com/open-telemetry/semantic-conventions/blob/main/docs/database/database-spans.md
         activity.DisplayName = string.IsNullOrEmpty(collName) ? $"{@event.CommandName} {databaseName}" : $"{@event.CommandName} {collName}";
         activity.AddTag("db.system", "mongodb");
         activity.AddTag("db.connection_id", @event.ConnectionId?.ToString());
         activity.AddTag("db.namespace", databaseName);
-        activity.AddTag("db.collection.name", collName);
+        if (!string.IsNullOrEmpty(collName))
+        {
+            activity.AddTag("db.collection.name", collName);
+        }
         activity.AddTag("db.operation.name", @event.CommandName);
         activity.AddTag("network.transport", "tcp");
         AddEndpointTags(activity, @event.ConnectionId?.ServerId?.EndPoint);
-        if (activity.IsAllDataRequested && ShouldCaptureCommandText(@event.CommandName, collName))
+        if (activity.IsAllDataRequested && ShouldCaptureCommandText(@event.CommandName, collName ?? string.Empty))
         {
-            var commandText = @event.Command.ToJson(new() { Indent = true });
-            activity.AddTag("db.query.text", TruncateCommandText(commandText));
+            // 边序列化边限长: 旧实现先完整序列化(带缩进)再截断,大批量 insert/update 每条命令都会分配数 MB
+            activity.AddTag("db.query.text", CappedJson.ToJson(@event.Command, IndentedJson, _options.MaxCommandTextLength));
         }
         _activityMap.TryAdd(@event.RequestId, activity);
     }

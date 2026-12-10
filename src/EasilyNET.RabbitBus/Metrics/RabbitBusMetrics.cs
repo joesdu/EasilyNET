@@ -17,6 +17,7 @@ internal static class RabbitBusMetrics
     public static readonly Counter<long> PublishedNormal = Meter.CreateCounter<long>("rabbitmq.publish.normal.total", description: "Total normal events published");
     public static readonly Counter<long> PublishRetried = Meter.CreateCounter<long>("rabbitmq.publish.retried.total", description: "Total messages successfully re-published from the retry queue");
     public static readonly Counter<long> PublishDiscarded = Meter.CreateCounter<long>("rabbitmq.publish.discarded.total", description: "Total messages discarded from the retry queue after exceeding max retries");
+    public static readonly Counter<long> PublishReturned = Meter.CreateCounter<long>("rabbitmq.publish.returned.total", description: "Total mandatory messages returned by the broker as unroutable");
 
     // 延迟投递相关
     public static readonly Counter<long> PublishedDelayed = Meter.CreateCounter<long>("rabbitmq.publish.delayed.total", description: "Total delayed events published into the delay ladder");

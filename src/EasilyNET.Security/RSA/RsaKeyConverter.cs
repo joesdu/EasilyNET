@@ -1,8 +1,4 @@
 using System.Security.Cryptography;
-using Org.BouncyCastle.Crypto.Parameters;
-using Org.BouncyCastle.Pkcs;
-using Org.BouncyCastle.Security;
-using Org.BouncyCastle.X509;
 
 // ReSharper disable UnusedType.Global
 // ReSharper disable UnusedMember.Global
@@ -31,13 +27,15 @@ public static class RsaKeyConverter
         ArgumentException.ThrowIfNullOrWhiteSpace(xmlPrivate);
         using var rsa = RSA.Create();
         rsa.FromXmlString(xmlPrivate);
-        var param = rsa.ExportParameters(true);
-        var privateKeyParam = new RsaPrivateCrtKeyParameters(new(1, param.Modulus), new(1, param.Exponent),
-            new(1, param.D), new(1, param.P),
-            new(1, param.Q), new(1, param.DP),
-            new(1, param.DQ), new(1, param.InverseQ));
-        var privateKey = PrivateKeyInfoFactory.CreatePrivateKeyInfo(privateKeyParam);
-        return Convert.ToBase64String(privateKey.ToAsn1Object().GetEncoded());
+        var pkcs8 = rsa.ExportPkcs8PrivateKey();
+        try
+        {
+            return Convert.ToBase64String(pkcs8);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pkcs8);
+        }
     }
 
     /// <summary>
@@ -53,10 +51,7 @@ public static class RsaKeyConverter
         ArgumentException.ThrowIfNullOrWhiteSpace(xmlPublic);
         using var rsa = RSA.Create();
         rsa.FromXmlString(xmlPublic);
-        var p = rsa.ExportParameters(false);
-        var keyParams = new RsaKeyParameters(false, new(1, p.Modulus), new(1, p.Exponent));
-        var publicKeyInfo = SubjectPublicKeyInfoFactory.CreateSubjectPublicKeyInfo(keyParams);
-        return Convert.ToBase64String(publicKeyInfo.ToAsn1Object().GetEncoded());
+        return Convert.ToBase64String(rsa.ExportSubjectPublicKeyInfo());
     }
 
     /// <summary>
@@ -70,21 +65,19 @@ public static class RsaKeyConverter
     public static string ToXmlPrivateKey(string base64Private)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(base64Private);
-        var privateKeyParams = (RsaPrivateCrtKeyParameters)PrivateKeyFactory.CreateKey(Convert.FromBase64String(base64Private));
-        using var rsa = RSA.Create();
-        var rsaParams = new RSAParameters
+        // 使用 BCL 导入 PKCS#8: 手工拼装 RSAParameters 时,若 DP/DQ/InverseQ 等分量存在前导 0 字节会被截短,
+        // 导致约 1% 的合法密钥导入失败
+        var pkcs8 = Convert.FromBase64String(base64Private);
+        try
         {
-            Modulus = privateKeyParams.Modulus.ToByteArrayUnsigned(),
-            Exponent = privateKeyParams.PublicExponent.ToByteArrayUnsigned(),
-            D = privateKeyParams.Exponent.ToByteArrayUnsigned(),
-            DP = privateKeyParams.DP.ToByteArrayUnsigned(),
-            DQ = privateKeyParams.DQ.ToByteArrayUnsigned(),
-            P = privateKeyParams.P.ToByteArrayUnsigned(),
-            Q = privateKeyParams.Q.ToByteArrayUnsigned(),
-            InverseQ = privateKeyParams.QInv.ToByteArrayUnsigned()
-        };
-        rsa.ImportParameters(rsaParams);
-        return rsa.ToXmlString(true);
+            using var rsa = RSA.Create();
+            rsa.ImportPkcs8PrivateKey(pkcs8, out _);
+            return rsa.ToXmlString(true);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pkcs8);
+        }
     }
 
     /// <summary>
@@ -98,14 +91,8 @@ public static class RsaKeyConverter
     public static string ToXmlPublicKey(string base64Public)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(base64Public);
-        var p = (RsaKeyParameters)PublicKeyFactory.CreateKey(Convert.FromBase64String(base64Public));
         using var rsa = RSA.Create();
-        var rsaParams = new RSAParameters
-        {
-            Modulus = p.Modulus.ToByteArrayUnsigned(),
-            Exponent = p.Exponent.ToByteArrayUnsigned()
-        };
-        rsa.ImportParameters(rsaParams);
+        rsa.ImportSubjectPublicKeyInfo(Convert.FromBase64String(base64Public), out _);
         return rsa.ToXmlString(false);
     }
 }

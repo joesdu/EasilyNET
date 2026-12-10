@@ -3,6 +3,7 @@ using EasilyNET.Mongo.Helpers;
 using EasilyNET.Mongo.Options;
 using EasilyNET.Mongo.Core;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization;
@@ -59,9 +60,10 @@ public static class MongoServiceExtensions
             return;
         }
         // 注册全局 DateTime 序列化器(Kind 可配置)
-        BsonSerializer.RegisterSerializer(new DateTimeSerializer(dateTimeKind));
+        // TryRegister: 若某个类型已被注册(或序列化器已被缓存),RegisterSerializer 会抛异常,导致其后的 decimal 序列化器不再注册
+        BsonSerializer.TryRegisterSerializer(new DateTimeSerializer(dateTimeKind));
         // 注册全局 Decimal 序列化器，将 decimal 序列化为 Decimal128
-        BsonSerializer.RegisterSerializer(new DecimalSerializer(BsonType.Decimal128));
+        BsonSerializer.TryRegisterSerializer(new DecimalSerializer(BsonType.Decimal128));
     }
 
     /// <param name="services">
@@ -157,6 +159,9 @@ public static class MongoServiceExtensions
             {
                 c.Resilience = options.Resilience;
                 c.DatabaseName = dbName;
+                // 旧实现只复制了上面两项,通过 ClientOptions 设置的索引管理选项被静默丢弃
+                c.DropUnmanagedIndexes = options.DropUnmanagedIndexes;
+                c.ProtectedIndexPrefixes.AddRange(options.ProtectedIndexPrefixes);
             });
         }
 
@@ -180,6 +185,8 @@ public static class MongoServiceExtensions
             option?.Invoke(options);
             // 确保 Convention 已注册（若用户未显式调用 ConfigureMongoConventions，则使用默认配置）
             MongoServiceExtensionsHelpers.EnsureConventionsRegistered();
+            // 记录上下文类型,供固定集合/时序集合/搜索索引判断实体归属
+            MongoContextEntityMap.Register(typeof(T));
             MongoServiceExtensionsHelpers.ApplyResilienceOptions(settings, options.Resilience);
             var dbName = options.DatabaseName ?? Constant.DefaultDbName;
             // 使用工厂委托注册，支持 DI 构造函数注入
@@ -201,7 +208,11 @@ public static class MongoServiceExtensions
                 context.Initialize(settings, dbName);
                 return context;
             });
-            services.AddSingleton(options);
+            // 按上下文类型注册(键为 typeof(T)): 多个上下文时,非泛型注册"后注册者胜出",
+            // 会把另一个上下文的 DropUnmanagedIndexes/ProtectedIndexPrefixes 应用到本上下文的数据库上
+            services.AddKeyedSingleton<BasicClientOptions>(typeof(T), options);
+            // 兼容: 保留首个上下文的非键控注册,供直接解析 BasicClientOptions 的既有代码使用
+            services.TryAddSingleton(options);
         }
     }
 }

@@ -26,6 +26,14 @@ public static class AutoDependencyInjectionServiceExtension
     /// </summary>
     private static readonly Lock _registrySyncLock = new();
 
+    private static void ValidateLifetime(ServiceLifetime lifetime)
+    {
+        if (lifetime is not (ServiceLifetime.Singleton or ServiceLifetime.Scoped or ServiceLifetime.Transient))
+        {
+            throw new ArgumentOutOfRangeException(nameof(lifetime), lifetime, null);
+        }
+    }
+
     /// <summary>
     ///     <para xml:lang="en">Get the application host</para>
     ///     <para xml:lang="zh">获取应用程序构建器</para>
@@ -161,7 +169,9 @@ public static class AutoDependencyInjectionServiceExtension
             _ = services.GetOrCreateRegistry();
             services.AddSingleton<IObjectAccessor<IHost>>(new ObjectAccessor<IHost>());
             services.AddScoped<IResolver>(sp => new DefaultResolver(sp, sp.GetRequiredService<ServiceRegistry>()));
-            services.AddSingleton(typeof(INamedServiceFactory<>), typeof(NamedServiceFactory<>));
+            // Transient: 工厂本身无状态,其注入的 IServiceProvider 即解析它的作用域.
+            // 若注册为 Singleton,则永远拿到根容器,Scoped 的命名服务会被根容器捕获(跨请求共享且不释放).
+            services.AddTransient(typeof(INamedServiceFactory<>), typeof(NamedServiceFactory<>));
             // Autofac-style implicit relationship types
             services.AddTransient(typeof(IIndex<,>), typeof(KeyedServiceIndex<,>));
             // Lazy<T> implicit relationship: defers resolution until first Value access.
@@ -182,20 +192,22 @@ public static class AutoDependencyInjectionServiceExtension
             ArgumentNullException.ThrowIfNull(implementationType);
             var registry = services.GetOrCreateRegistry();
             registry.RegisterNamedService(key, serviceType, implementationType, lifetime);
-            switch (lifetime)
-            {
-                case ServiceLifetime.Singleton:
-                    services.AddKeyedSingleton(serviceType, key, (p, _) => p.CreateInstance(implementationType));
-                    break;
-                case ServiceLifetime.Scoped:
-                    services.AddKeyedScoped(serviceType, key, (p, _) => p.CreateInstance(implementationType));
-                    break;
-                case ServiceLifetime.Transient:
-                    services.AddKeyedTransient(serviceType, key, (p, _) => p.CreateInstance(implementationType));
-                    break;
-                default:
-                    throw new ArgumentOutOfRangeException(nameof(lifetime), lifetime, null);
-            }
+            ValidateLifetime(lifetime);
+            // 按类型注册而非工厂: 由容器自身选择构造函数(多个公共构造函数时取可满足的最长者),
+            // 且描述符对 ValidateOnBuild 可见,缺失的依赖能在启动时被发现
+            services.Add(new ServiceDescriptor(serviceType, key, implementationType, lifetime));
+            return services;
+        }
+
+        /// <summary>
+        /// 以键控方式把 <paramref name="serviceType" /> 转发到已注册的键控锚点 <paramref name="anchorType" />,
+        /// 使 Singleton/Scoped 下多个服务类型共享同一实例
+        /// </summary>
+        internal IServiceCollection AddNamedServiceForward(Type serviceType, object key, Type anchorType, ServiceLifetime lifetime)
+        {
+            ValidateLifetime(lifetime);
+            services.GetOrCreateRegistry().RegisterNamedService(key, serviceType, anchorType, lifetime);
+            services.Add(ServiceDescriptor.DescribeKeyed(serviceType, key, (p, k) => p.GetRequiredKeyedService(anchorType, k), lifetime));
             return services;
         }
 

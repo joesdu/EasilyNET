@@ -1,3 +1,4 @@
+using EasilyNET.Mongo.Helpers;
 using System.Collections;
 using System.Reflection;
 using EasilyNET.Core.Misc;
@@ -18,15 +19,23 @@ internal static class IndexFieldCollector
         Type type,
         bool useCamelCase,
         string? parentPath,
-        List<(string Path, MongoIndexAttribute Attr, Type DeclaringType)> fields,
+        List<(string Path, MongoIndexAttribute Attr, Type PropertyType)> fields,
         List<string> textFields,
         List<(string Path, MongoIndexAttribute Attr)> allWildcardFields,
-        HashSet<string>? timeSeriesFields = null)
+        HashSet<string>? timeSeriesFields = null,
+        HashSet<Type>? visiting = null)
     {
+        // 记录当前递归路径上的类型: 自引用或互相引用的实体(如 Category.Parent)会无限递归,
+        // 由此产生的 StackOverflowException 无法捕获,会在启动时直接杀死进程
+        visiting ??= [];
+        if (!visiting.Add(type))
+        {
+            return;
+        }
         foreach (var prop in type.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
         {
             var propType = prop.PropertyType;
-            var fieldName = useCamelCase ? prop.Name.ToLowerCamelCase() : prop.Name;
+            var fieldName = BsonElementNameResolver.GetElementName(type, prop, useCamelCase); // 与驱动序列化一致: 遵循 [BsonElement]、Id→_id 与命名约定
             var fullPath = string.IsNullOrEmpty(parentPath) ? fieldName : $"{parentPath}.{fieldName}";
 
             // 检查是否为时序字段，如果是则跳过
@@ -41,7 +50,7 @@ internal static class IndexFieldCollector
                 {
                     case EIndexType.Text:
                         textFields.Add(path);
-                        fields.Add((path, attr, type));
+                        fields.Add((path, attr, propType));
                         break;
                     case EIndexType.Wildcard:
                     {
@@ -73,11 +82,11 @@ internal static class IndexFieldCollector
                                 Collation = attr.Collation,
                                 TextIndexOptions = attr.TextIndexOptions
                             };
-                            fields.Add((path, multikeyAttr, type));
+                            fields.Add((path, multikeyAttr, propType));
                         }
                         else
                         {
-                            fields.Add((path, attr, type));
+                            fields.Add((path, attr, propType));
                         }
                         break;
                     }
@@ -91,15 +100,51 @@ internal static class IndexFieldCollector
                 !typeof(IEnumerable).IsAssignableFrom(propType) &&
                 !propType.Assembly.GetName().Name!.StartsWith("System", StringComparison.OrdinalIgnoreCase))
             {
-                CollectIndexFields(propType, useCamelCase, fullPath, fields, textFields, allWildcardFields, timeSeriesFields);
+                CollectIndexFields(propType, useCamelCase, fullPath, fields, textFields, allWildcardFields, timeSeriesFields, visiting);
             }
         }
+        visiting.Remove(type);
     }
 
     /// <summary>
     /// 验证文本索引
     /// </summary>
-    internal static void ValidateTextIndexes(List<(string Path, MongoIndexAttribute Attr, Type DeclaringType)> allIndexFields, List<string> allTextFields)
+    /// <summary>
+    /// 判断类型(含按同样规则递归的嵌套类型)上是否存在 <see cref="MongoIndexAttribute" />。
+    /// 旧实现只检查顶层属性,索引特性只标注在嵌套类型上的实体会被整体跳过
+    /// </summary>
+    internal static bool HasIndexAttributes(Type type, HashSet<Type>? visiting = null)
+    {
+        visiting ??= [];
+        if (!visiting.Add(type))
+        {
+            return false;
+        }
+        foreach (var prop in type.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+        {
+            if (prop.IsDefined(typeof(MongoIndexAttribute), false))
+            {
+                return true;
+            }
+            var propType = prop.PropertyType;
+            if (IsNestedDocumentType(propType) && HasIndexAttributes(propType, visiting))
+            {
+                return true;
+            }
+        }
+        visiting.Remove(type);
+        return false;
+    }
+
+    // 与 CollectIndexFields 的递归条件保持一致
+    private static bool IsNestedDocumentType(Type propType) =>
+        propType.IsClass &&
+        propType != typeof(string) &&
+        !propType.IsEnum &&
+        !typeof(IEnumerable).IsAssignableFrom(propType) &&
+        !propType.Assembly.GetName().Name!.StartsWith("System", StringComparison.OrdinalIgnoreCase);
+
+    internal static void ValidateTextIndexes(List<(string Path, MongoIndexAttribute Attr, Type PropertyType)> allIndexFields, List<string> allTextFields)
     {
         if (allTextFields.Count <= 0)
         {

@@ -106,4 +106,17 @@ public sealed class ChangeStreamHandlerOptions
     ///     </para>
     /// </summary>
     public ChangeStreamFullDocumentOption FullDocument { get; set; } = ChangeStreamFullDocumentOption.UpdateLookup;
+
+    /// <summary>
+    ///     <para xml:lang="en">
+    ///     Whether to skip an event whose handler threw and continue with the next one. Defaults to <see langword="false" />: the stream is reopened
+    ///     from the last successfully handled event so the failed event is redelivered (at-least-once). Note that a permanently failing event then
+    ///     blocks the stream until <see cref="MaxRetryAttempts" /> is reached.
+    ///     </para>
+    ///     <para xml:lang="zh">
+    ///     处理器抛出异常时是否跳过该事件继续处理下一个。默认 <see langword="false" />: 从最后一个成功处理的事件处重新打开变更流,
+    ///     使失败的事件被重新投递(至少一次)。注意: 持续失败的事件会阻塞变更流,直到达到 <see cref="MaxRetryAttempts" />。
+    ///     </para>
+    /// </summary>
+    public bool SkipFailedEvents { get; set; }
 }

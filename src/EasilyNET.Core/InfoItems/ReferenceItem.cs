@@ -49,7 +49,7 @@ public class ReferenceItem : IEquatable<ReferenceItem>
     ///     <para xml:lang="zh">对比两个对象是否相同,通常理解为数据一致就相等</para>
     /// </summary>
     /// <param name="other"></param>
-    public bool Equals(ReferenceItem? other) => Equals(this, other!);
+    public bool Equals(ReferenceItem? other) => Equals(this, other);
 
     /// <summary>
     ///     <para xml:lang="en">Compare whether the objects are equal</para>
@@ -83,7 +83,7 @@ public class ReferenceItem : IEquatable<ReferenceItem>
     /// <param name="x"></param>
     /// <param name="y"></param>
     /// <exception cref="NotImplementedException"></exception>
-    public static bool Equals(ReferenceItem x, ReferenceItem y) => x.Rid == y.Rid && x.Name == y.Name;
+    public static bool Equals(ReferenceItem? x, ReferenceItem? y) => ReferenceEquals(x, y) || (x is not null && y is not null && x.Rid == y.Rid && x.Name == y.Name);
 
     /// <summary>
     ///     <para xml:lang="en">Compare whether the values of two objects are the same (will compare all members in the object)</para>
@@ -91,7 +91,7 @@ public class ReferenceItem : IEquatable<ReferenceItem>
     /// </summary>
     /// <param name="x"></param>
     /// <param name="y"></param>
-    public static bool operator ==(ReferenceItem x, ReferenceItem y) => Equals(x, y);
+    public static bool operator ==(ReferenceItem? x, ReferenceItem? y) => Equals(x, y);
 
     /// <summary>
     ///     <para xml:lang="en">Compare whether the values of two objects are different (will compare all members in the object)</para>
@@ -99,5 +99,5 @@ public class ReferenceItem : IEquatable<ReferenceItem>
     /// </summary>
     /// <param name="x"></param>
     /// <param name="y"></param>
-    public static bool operator !=(ReferenceItem x, ReferenceItem y) => !Equals(x, y);
+    public static bool operator !=(ReferenceItem? x, ReferenceItem? y) => !Equals(x, y);
 }

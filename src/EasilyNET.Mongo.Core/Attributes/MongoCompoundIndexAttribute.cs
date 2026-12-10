@@ -45,9 +45,10 @@ public class MongoCompoundIndexAttribute : Attribute
     public bool Sparse { get; set; }
 
     /// <summary>
-    /// TTL索引的过期秒数（仅对TTL索引有效）
+    /// TTL索引的过期秒数。小于 0 表示不设置(默认 -1)。
+    /// <para>注意: MongoDB 仅支持单字段 TTL 索引,复合索引设置该值会在索引创建阶段抛出异常。</para>
     /// </summary>
-    public int? ExpireAfterSeconds { get; set; }
+    public int ExpireAfterSeconds { get; set; } = -1;
 
     /// <summary>
     /// 排序规则（Collation，json字符串）

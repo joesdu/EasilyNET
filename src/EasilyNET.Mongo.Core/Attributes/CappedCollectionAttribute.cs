@@ -40,5 +40,20 @@ public sealed class CappedCollectionAttribute(string collectionName, long maxSiz
     ///     如果未设置，MongoDB 仅强制执行大小限制。
     ///     </para>
     /// </summary>
-    public long? MaxDocuments { get; set; }
-}
+    /// <remarks>小于等于 0 表示不限制文档数量(默认 0)。可空类型不能作为特性参数,旧的 <c>long?</c> 声明导致无法在特性中设置该值。</remarks>
+    public long MaxDocuments { get; set; }
+
+    /// <summary>
+    ///     <para xml:lang="en">
+    ///     Optional. The <c>MongoContext</c> type this definition belongs to; it is then applied only to that context's database.
+    ///     When not set, the entity belongs to the context that declares an <c>IMongoCollection&lt;TEntity&gt;</c> property for it; if no context declares it
+    ///     and exactly one context is registered, that context is used. With several contexts and no declaration, the definition is skipped with a warning.
+    ///     </para>
+    ///     <para xml:lang="zh">
+    ///     可选。该定义所属的 <c>MongoContext</c> 类型,设置后只会应用到该上下文的数据库。
+    ///     未设置时,归属于声明了 <c>IMongoCollection&lt;TEntity&gt;</c> 属性的上下文;若没有上下文声明且只注册了一个上下文,则归该上下文;
+    ///     注册了多个上下文又无法确定归属时,跳过并记录警告。
+    ///     </para>
+    /// </summary>
+    public Type? ContextType { get; set; }
+}

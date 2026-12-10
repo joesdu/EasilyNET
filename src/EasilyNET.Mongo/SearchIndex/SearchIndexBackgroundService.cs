@@ -83,7 +83,10 @@ internal sealed class SearchIndexBackgroundService<T>(IServiceProvider servicePr
         {
             ct.ThrowIfCancellationRequested();
             var entityType = prop.PropertyType.GetGenericArguments()[0];
-            var searchIndexAttrs = entityType.GetCustomAttributes<MongoSearchIndexAttribute>(false).ToList();
+            // 实体由本上下文的属性声明;若特性显式指定了其它上下文,则以特性为准
+            var searchIndexAttrs = entityType.GetCustomAttributes<MongoSearchIndexAttribute>(false)
+                                             .Where(a => a.ContextType is null || a.ContextType.IsAssignableFrom(typeof(T)))
+                                             .ToList();
             if (searchIndexAttrs.Count == 0)
             {
                 continue;
@@ -106,7 +109,10 @@ internal sealed class SearchIndexBackgroundService<T>(IServiceProvider servicePr
             {
                 continue;
             }
-            var searchIndexAttrs = type.GetCustomAttributes<MongoSearchIndexAttribute>(false).ToList();
+            // 只处理属于当前上下文的定义: 指定了 CollectionName 的搜索索引以前会在每个已注册上下文的数据库里都创建一份
+            var searchIndexAttrs = type.GetCustomAttributes<MongoSearchIndexAttribute>(false)
+                                       .Where(a => IsOwnedByContext(type, a.ContextType))
+                                       .ToList();
             if (searchIndexAttrs.Count == 0)
             {
                 continue;
@@ -140,6 +146,10 @@ internal sealed class SearchIndexBackgroundService<T>(IServiceProvider servicePr
         var collection = dbContext.Database.GetCollection<BsonDocument>(collectionName);
         // Get existing search indexes
         var existingIndexes = await SearchIndexManager.GetExistingSearchIndexesAsync(collection, logger, ct).ConfigureAwait(false);
+        if (existingIndexes is null)
+        {
+            return; // 已记录原因(不支持 Atlas Search 或列举失败)
+        }
         foreach (var indexAttr in searchIndexAttrs)
         {
             ct.ThrowIfCancellationRequested();
@@ -176,6 +186,24 @@ internal sealed class SearchIndexBackgroundService<T>(IServiceProvider servicePr
                     indexAttr.Name, indexType, collectionName);
             }
             await SearchIndexManager.CreateSearchIndexAsync(collection, indexAttr.Name, indexType, definition, logger, ct).ConfigureAwait(false);
+        }
+    }
+
+    private bool IsOwnedByContext(Type entityType, Type? declaredContext)
+    {
+        switch (MongoContextEntityMap.Resolve(entityType, declaredContext, typeof(T)))
+        {
+            case EntityOwnership.Owned:
+                return true;
+            case EntityOwnership.Ambiguous:
+                if (logger.IsEnabled(LogLevel.Warning))
+                {
+                    logger.LogWarning("Search index definition on {EntityType} is skipped for {Context}: several MongoContexts are registered and none declares an IMongoCollection<{EntityType}> property. Set MongoSearchIndexAttribute.ContextType to choose the context.",
+                        entityType.Name, typeof(T).Name, entityType.Name);
+                }
+                return false;
+            default:
+                return false;
         }
     }
 

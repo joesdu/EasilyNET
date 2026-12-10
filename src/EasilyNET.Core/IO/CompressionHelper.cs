@@ -30,7 +30,7 @@ public static class CompressionHelper
         {
             deflateStream.Write(data, 0, data.Length);
         }
-        return [.. memoryStream];
+        return memoryStream.ToArray();
     }
 
     /// <summary>
@@ -46,7 +46,7 @@ public static class CompressionHelper
         {
             deflateStream.Write(data, 0, data.Length);
         }
-        return [.. memoryStream];
+        return memoryStream.ToArray();
     }
 
     /// <summary>
@@ -57,15 +57,34 @@ public static class CompressionHelper
     ///     <para xml:lang="en">Compressed byte array</para>
     ///     <para xml:lang="zh">压缩的字节数组</para>
     /// </param>
-    public static byte[] Decompress(byte[] compressedData)
+    /// <remarks>
+    ///     <para xml:lang="en">No size limit is applied. For data from untrusted sources use the overload with <c>maxDecompressedBytes</c>.</para>
+    ///     <para xml:lang="zh">不限制解压大小。对来源不可信的数据请使用带 <c>maxDecompressedBytes</c> 的重载(防止压缩炸弹)。</para>
+    /// </remarks>
+    public static byte[] Decompress(byte[] compressedData) => Decompress(compressedData, long.MaxValue);
+
+    /// <summary>
+    ///     <para xml:lang="en">Decompress with a limit on the decompressed size (zip-bomb protection)</para>
+    ///     <para xml:lang="zh">限制解压后大小地解压(防压缩炸弹)</para>
+    /// </summary>
+    /// <param name="compressedData">
+    ///     <para xml:lang="en">Compressed byte array</para>
+    ///     <para xml:lang="zh">压缩的字节数组</para>
+    /// </param>
+    /// <param name="maxDecompressedBytes">
+    ///     <para xml:lang="en">Maximum decompressed size in bytes; exceeding it throws <see cref="InvalidDataException" /></para>
+    ///     <para xml:lang="zh">解压后的最大字节数,超过时抛出 <see cref="InvalidDataException" /></para>
+    /// </param>
+    public static byte[] Decompress(byte[] compressedData, long maxDecompressedBytes)
     {
         ArgumentNullException.ThrowIfNull(compressedData);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDecompressedBytes);
         // 无需线程安全: 方法内局部变量，生命周期完全封闭
         using var memoryStream = new PooledMemoryStream(compressedData);
         using var deflateStream = new DeflateStream(memoryStream, CompressionMode.Decompress);
         using var decompressedMemoryStream = new PooledMemoryStream();
-        deflateStream.CopyTo(decompressedMemoryStream);
-        return [.. decompressedMemoryStream];
+        new ExtractionBudget(maxDecompressedBytes).Copy(deflateStream, decompressedMemoryStream);
+        return decompressedMemoryStream.ToArray();
     }
 
     /// <summary>
@@ -81,7 +100,7 @@ public static class CompressionHelper
         {
             await deflateStream.WriteAsync(data.AsMemory(), cancellationToken);
         }
-        return [.. memoryStream];
+        return memoryStream.ToArray();
     }
 
     /// <summary>
@@ -97,22 +116,42 @@ public static class CompressionHelper
         {
             await deflateStream.WriteAsync(data.AsMemory(), cancellationToken);
         }
-        return [.. memoryStream];
+        return memoryStream.ToArray();
     }
 
     /// <summary>
     ///     <para xml:lang="en">Decompress asynchronously</para>
     ///     <para xml:lang="zh">异步解压</para>
     /// </summary>
-    public static async Task<byte[]> DecompressAsync(byte[] compressedData, CancellationToken cancellationToken = default)
+    public static Task<byte[]> DecompressAsync(byte[] compressedData, CancellationToken cancellationToken = default) => DecompressAsync(compressedData, long.MaxValue, cancellationToken);
+
+    /// <summary>
+    ///     <para xml:lang="en">Decompress asynchronously with a limit on the decompressed size (zip-bomb protection)</para>
+    ///     <para xml:lang="zh">限制解压后大小地异步解压(防压缩炸弹)</para>
+    /// </summary>
+    /// <param name="compressedData">
+    ///     <para xml:lang="en">Compressed byte array</para>
+    ///     <para xml:lang="zh">压缩的字节数组</para>
+    /// </param>
+    /// <param name="maxDecompressedBytes">
+    ///     <para xml:lang="en">Maximum decompressed size in bytes; exceeding it throws <see cref="InvalidDataException" /></para>
+    ///     <para xml:lang="zh">解压后的最大字节数,超过时抛出 <see cref="InvalidDataException" /></para>
+    /// </param>
+    /// <param name="cancellationToken">
+    ///     <para xml:lang="en">Cancellation token</para>
+    ///     <para xml:lang="zh">取消令牌</para>
+    /// </param>
+    public static async Task<byte[]> DecompressAsync(byte[] compressedData, long maxDecompressedBytes, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(compressedData);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDecompressedBytes);
         // 无需线程安全: 异步方法内局部变量，生命周期完全封闭
         await using var input = new PooledMemoryStream(compressedData);
         await using var deflateStream = new DeflateStream(input, CompressionMode.Decompress);
         await using var output = new PooledMemoryStream();
-        await deflateStream.CopyToAsync(output, cancellationToken);
-        return [.. output];
+        await new ExtractionBudget(maxDecompressedBytes).CopyAsync(deflateStream, output, cancellationToken).ConfigureAwait(false);
+        // ToArray 为单次块拷贝;集合展开 [.. output] 会经由 IEnumerable<byte> 逐字节复制
+        return output.ToArray();
     }
 
     /// <summary>
@@ -145,12 +184,35 @@ public static class CompressionHelper
     ///     <para xml:lang="en">Decompress from source stream to destination stream (async)</para>
     ///     <para xml:lang="zh">从源流解压到目标流(异步)</para>
     /// </summary>
-    public static async ValueTask DecompressAsync(Stream source, Stream destination, CancellationToken cancellationToken = default)
+    public static ValueTask DecompressAsync(Stream source, Stream destination, CancellationToken cancellationToken = default) => DecompressAsync(source, destination, long.MaxValue, cancellationToken);
+
+    /// <summary>
+    ///     <para xml:lang="en">Decompress from source stream to destination stream with a size limit (async, zip-bomb protection)</para>
+    ///     <para xml:lang="zh">限制解压后大小地从源流解压到目标流(异步,防压缩炸弹)</para>
+    /// </summary>
+    /// <param name="source">
+    ///     <para xml:lang="en">Compressed source stream</para>
+    ///     <para xml:lang="zh">压缩的源流</para>
+    /// </param>
+    /// <param name="destination">
+    ///     <para xml:lang="en">Destination stream</para>
+    ///     <para xml:lang="zh">目标流</para>
+    /// </param>
+    /// <param name="maxDecompressedBytes">
+    ///     <para xml:lang="en">Maximum decompressed size in bytes; exceeding it throws <see cref="InvalidDataException" /></para>
+    ///     <para xml:lang="zh">解压后的最大字节数,超过时抛出 <see cref="InvalidDataException" /></para>
+    /// </param>
+    /// <param name="cancellationToken">
+    ///     <para xml:lang="en">Cancellation token</para>
+    ///     <para xml:lang="zh">取消令牌</para>
+    /// </param>
+    public static async ValueTask DecompressAsync(Stream source, Stream destination, long maxDecompressedBytes, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(destination);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDecompressedBytes);
         await using var deflateStream = new DeflateStream(source, CompressionMode.Decompress, true);
-        await deflateStream.CopyToAsync(destination, cancellationToken);
+        await new ExtractionBudget(maxDecompressedBytes).CopyAsync(deflateStream, destination, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

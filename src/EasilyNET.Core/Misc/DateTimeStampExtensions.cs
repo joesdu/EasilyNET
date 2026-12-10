@@ -102,7 +102,7 @@ public static class DateTimeStampExtensions
             var multiplier = 1000; // default units are seconds
             switch (value[end])
             {
-                case 's' when value[end - 1] == 'm':
+                case 's' when end >= 1 && value[end - 1] == 'm':
                     value = value[..^2];
                     multiplier = 1;
                     break;
@@ -130,8 +130,13 @@ public static class DateTimeStampExtensions
             const NumberStyles numberStyles = NumberStyles.None;
             if (double.TryParse(value, numberStyles, CultureInfo.InvariantCulture, out var multiplicand))
             {
-                result = TimeSpan.FromMilliseconds(multiplicand * multiplier);
-                return true;
+                var milliseconds = multiplicand * multiplier;
+                // Try 方法不应抛异常: 超出 TimeSpan 可表示范围的值按解析失败处理
+                if (milliseconds <= TimeSpan.MaxValue.TotalMilliseconds)
+                {
+                    result = TimeSpan.FromMilliseconds(milliseconds);
+                    return true;
+                }
             }
         }
         result = TimeSpan.Zero;

@@ -65,6 +65,14 @@ public sealed class EnumKeyDictionarySerializer<TKey, TValue> : SerializerBase<D
     /// <inheritdoc />
     public override void Serialize(BsonSerializationContext context, BsonSerializationArgs args, Dictionary<TKey, TValue> value)
     {
+        WriteEntries(context, value);
+    }
+
+    /// <summary>
+    /// 直接枚举任意键值对序列写出文档,接口类型的字典无需先复制成 Dictionary;null 写为 BSON null
+    /// </summary>
+    internal void WriteEntries(BsonSerializationContext context, IEnumerable<KeyValuePair<TKey, TValue>>? value)
+    {
         if (value is null)
         {
             // A null dictionary field must serialize to BSON null, not throw a NullReferenceException in the foreach.
@@ -163,7 +171,7 @@ public sealed class EnumKeyIDictionarySerializer<TKey, TValue> : SerializerBase<
     /// <inheritdoc />
     public override void Serialize(BsonSerializationContext context, BsonSerializationArgs args, IDictionary<TKey, TValue> value)
     {
-        _inner.Serialize(context, args, value as Dictionary<TKey, TValue> ?? value.ToDictionary(kv => kv.Key, kv => kv.Value));
+        _inner.WriteEntries(context, value);
     }
 
     /// <inheritdoc />
@@ -181,9 +189,61 @@ public sealed class EnumKeyReadOnlyDictionarySerializer<TKey, TValue> : Serializ
     /// <inheritdoc />
     public override void Serialize(BsonSerializationContext context, BsonSerializationArgs args, IReadOnlyDictionary<TKey, TValue> value)
     {
-        _inner.Serialize(context, args, value as Dictionary<TKey, TValue> ?? value.ToDictionary(kv => kv.Key, kv => kv.Value));
+        _inner.WriteEntries(context, value);
     }
 
     /// <inheritdoc />
     public override IReadOnlyDictionary<TKey, TValue> Deserialize(BsonDeserializationContext context, BsonDeserializationArgs args) => _inner.Deserialize(context, args);
+}
+/// <summary>
+///     <para xml:lang="en">
+///     Serialization provider that supplies the enum-key dictionary serializers only for <c>Dictionary&lt;TEnum, TValue&gt;</c>,
+///     <c>IDictionary&lt;TEnum, TValue&gt;</c> and <c>IReadOnlyDictionary&lt;TEnum, TValue&gt;</c> whose key is an enum. Every other dictionary type is left to
+///     the driver.
+///     </para>
+///     <para xml:lang="zh">
+///     仅为键类型是枚举的 <c>Dictionary&lt;TEnum, TValue&gt;</c>、<c>IDictionary&lt;TEnum, TValue&gt;</c>、<c>IReadOnlyDictionary&lt;TEnum, TValue&gt;</c>
+///     提供枚举键字典序列化器的序列化提供程序,其它字典类型交给驱动默认处理。
+///     </para>
+/// </summary>
+/// <remarks>
+///     <para xml:lang="en">
+///     Registering the open generic definitions directly (<c>RegisterGenericSerializerDefinition</c>) would apply to every closed dictionary type, so after
+///     the call any <c>Dictionary&lt;string, X&gt;</c> failed to (de)serialize because the serializer's <c>TKey : Enum</c> constraint was violated.
+///     </para>
+///     <para xml:lang="zh">
+///     直接注册开放泛型定义(<c>RegisterGenericSerializerDefinition</c>)会作用于所有封闭的字典类型,注册后任何 <c>Dictionary&lt;string, X&gt;</c>
+///     都会因违反序列化器的 <c>TKey : Enum</c> 约束而无法序列化/反序列化。
+///     </para>
+/// </remarks>
+public sealed class EnumKeyDictionarySerializationProvider : IBsonSerializationProvider
+{
+    /// <inheritdoc />
+    public IBsonSerializer? GetSerializer(Type type)
+    {
+        if (!type.IsGenericType || type.ContainsGenericParameters)
+        {
+            return null;
+        }
+        var arguments = type.GetGenericArguments();
+        if (arguments.Length != 2 || !arguments[0].IsEnum)
+        {
+            return null;
+        }
+        var definition = type.GetGenericTypeDefinition();
+        Type? serializerDefinition = null;
+        if (definition == typeof(Dictionary<,>))
+        {
+            serializerDefinition = typeof(EnumKeyDictionarySerializer<,>);
+        }
+        else if (definition == typeof(IDictionary<,>))
+        {
+            serializerDefinition = typeof(EnumKeyIDictionarySerializer<,>);
+        }
+        else if (definition == typeof(IReadOnlyDictionary<,>))
+        {
+            serializerDefinition = typeof(EnumKeyReadOnlyDictionarySerializer<,>);
+        }
+        return serializerDefinition is null ? null : (IBsonSerializer?)Activator.CreateInstance(serializerDefinition.MakeGenericType(arguments));
+    }
 }

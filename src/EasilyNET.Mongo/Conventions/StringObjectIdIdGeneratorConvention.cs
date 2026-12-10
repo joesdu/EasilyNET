@@ -34,23 +34,6 @@ namespace EasilyNET.Mongo.Conventions;
 internal sealed class StringToObjectIdIdGeneratorConvention : ConventionBase, IPostProcessingConvention
 {
     /// <summary>
-    ///     <para xml:lang="en">
-    ///     Tracks types that have already been processed to prevent infinite recursion
-    ///     when circular references exist (e.g., Type A references Type B, Type B references Type A).
-    ///     </para>
-    ///     <para xml:lang="zh">
-    ///     追踪已处理的类型，防止存在循环引用时（如类型 A 引用类型 B，类型 B 引用类型 A）导致无限递归。
-    ///     </para>
-    /// </summary>
-    private static readonly ConcurrentDictionary<Type, byte> ProcessedTypes = new();
-
-    /// <summary>
-    ///     <para xml:lang="en">Global lock for BsonClassMap registration/lookup critical section.</para>
-    ///     <para xml:lang="zh">BsonClassMap 注册/查找临界区的全局锁。</para>
-    /// </summary>
-    private static readonly Lock ClassMapLock = new();
-
-    /// <summary>
     ///     <para xml:lang="en">Process after class mapping is completed</para>
     ///     <para xml:lang="zh">在类映射完成后进行处理</para>
     /// </summary>
@@ -58,88 +41,19 @@ internal sealed class StringToObjectIdIdGeneratorConvention : ConventionBase, IP
     ///     <para xml:lang="en">Bson class map</para>
     ///     <para xml:lang="zh">Bson类映射</para>
     /// </param>
+    /// <remarks>
+    /// 只配置当前 ClassMap 的 Id 成员;嵌套类型会在各自自动映射时经过本约定。
+    /// 旧实现用静态"已处理类型"集合去重并递归注册嵌套类型: 同一类型的另一个 ClassMap 实例(例如并发首次访问时)会被跳过而得不到
+    /// Id 生成器,该类型的字符串 Id 会以字符串而非 ObjectId 存储;递归中注册的也是未 AutoMap 的空映射。
+    /// </remarks>
     public void PostProcess(BsonClassMap classMap)
     {
-        ProcessClassMap(classMap);
-    }
-
-    /// <summary>
-    ///     <para xml:lang="en">Recursively process class mapping to ensure that the Id fields of all sub-objects are correctly configured</para>
-    ///     <para xml:lang="zh">递归处理类映射，确保所有子对象的Id字段都被正确配置</para>
-    /// </summary>
-    /// <param name="classMap">
-    ///     <para xml:lang="en">Bson class map</para>
-    ///     <para xml:lang="zh">Bson类映射</para>
-    /// </param>
-    private static void ProcessClassMap(BsonClassMap classMap)
-    {
-        var classType = classMap.ClassType;
-        // 跳过已处理的类型，防止循环引用导致无限递归
-        if (!ProcessedTypes.TryAdd(classType, 0))
-        {
-            return;
-        }
-        // 获取Id成员映射
         var idMemberMap = classMap.IdMemberMap;
         // 如果Id生成器为空且成员类型为string，则设置自定义Id生成器和序列化器。
         // 必须先判断 IsFrozen：对已冻结(已注册并被使用)的 ClassMap 调用 SetIdGenerator/SetSerializer 会抛 InvalidOperationException。
         if (!classMap.IsFrozen && idMemberMap is { IdGenerator: null } && idMemberMap.MemberType == typeof(string))
         {
             idMemberMap.SetIdGenerator(new CustomStringObjectIdGenerator()).SetSerializer(new StringSerializer(BsonType.ObjectId));
-        }
-        // 递归处理所有成员映射
-        foreach (var memberMap in classMap.AllMemberMaps)
-        {
-            var memberType = memberMap.MemberType;
-            // 跳过基础类型、字符串、枚举和值类型，避免不必要递归
-            if (memberType.IsPrimitive || memberType == typeof(string) || memberType.IsEnum || memberType.IsValueType)
-            {
-                continue;
-            }
-            // 跳过已处理的类型
-            if (ProcessedTypes.ContainsKey(memberType))
-            {
-                continue;
-            }
-            // 如果成员类型是泛型集合，则处理集合中的项
-            if (typeof(IEnumerable).IsAssignableFrom(memberType) && memberType.IsGenericType)
-            {
-                var itemType = memberType.GetGenericArguments().FirstOrDefault();
-                if (itemType is null || itemType.IsPrimitive || itemType == typeof(string) || itemType.IsEnum || itemType.IsValueType)
-                {
-                    continue;
-                }
-                if (ProcessedTypes.ContainsKey(itemType))
-                {
-                    continue;
-                }
-                var itemClassMap = GetOrRegisterClassMap(itemType);
-                ProcessClassMap(itemClassMap);
-            }
-            // 如果成员类型已经注册，则递归处理
-            else if (BsonClassMap.IsClassMapRegistered(memberType))
-            {
-                var nestedClassMap = GetOrRegisterClassMap(memberType);
-                ProcessClassMap(nestedClassMap);
-            }
-            // 否则，注册成员类型并递归处理
-            else
-            {
-                var nestedClassMap = GetOrRegisterClassMap(memberType);
-                ProcessClassMap(nestedClassMap);
-            }
-        }
-    }
-
-    private static BsonClassMap GetOrRegisterClassMap(Type type)
-    {
-        lock (ClassMapLock)
-        {
-            if (!BsonClassMap.IsClassMapRegistered(type))
-            {
-                BsonClassMap.RegisterClassMap(new(type));
-            }
-            return BsonClassMap.LookupClassMap(type);
         }
     }
 }

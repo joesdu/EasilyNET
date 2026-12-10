@@ -434,7 +434,8 @@ public sealed class BigNumber : IEquatable<BigNumber>, IComparable<BigNumber>
         else
         {
             Whole = BigInteger.Parse(number);
-            Numerator = 1;
+            // 整数没有小数部分: 分子必须为 0,否则 Simplify 会按 Whole + 1/1 计算,使结果多 1
+            Numerator = 0;
             Denominator = 1;
             Sign = GetSign();
             Simplify();
@@ -837,7 +838,8 @@ public sealed class BigNumber : IEquatable<BigNumber>, IComparable<BigNumber>
             throw new ArgumentOutOfRangeException(nameof(b), "Exponent must be non-negative.");
         }
         var (num, den) = a.AsFraction();
-        var result = One;
+        // 不能直接返回共享的静态实例 One: 本类型可变,调用方修改返回值会污染全局的 One
+        var result = new BigNumber(1);
         var baseVal = FromBigInteger(num, den);
         var exp = b;
         while (exp > 0)
@@ -970,18 +972,8 @@ public sealed class BigNumber : IEquatable<BigNumber>, IComparable<BigNumber>
     /// <returns></returns>
     public static BigInteger GreatestCommonFactor(BigInteger a, BigInteger b)
     {
-        while (a != 0 && b != 0)
-        {
-            if (a > b)
-            {
-                a %= b;
-            }
-            else
-            {
-                b %= a;
-            }
-        }
-        return a | b;
+        // 原手写的取模循环在存在负数时不收敛(例如 -4 与 6 会无限循环),改用 BCL 实现,结果恒为非负
+        return BigInteger.GreatestCommonDivisor(a, b);
     }
 
     /// <summary>
@@ -1042,24 +1034,9 @@ public sealed class BigNumber : IEquatable<BigNumber>, IComparable<BigNumber>
     /// <returns></returns>
     public int GetSign()
     {
-        var sign = 0;
-        if (Whole.Sign != 0 && Numerator.Sign != 0 && Denominator.Sign != 0)
-        {
-            sign = Whole.Sign * Numerator.Sign * Denominator.Sign;
-        }
-        else if (Whole.Sign != 0 && Numerator != 0)
-        {
-            sign = Whole.Sign * Numerator.Sign;
-        }
-        else if (Whole.Sign != 0 && Denominator.Sign != 0)
-        {
-            sign = Whole.Sign * Denominator.Sign;
-        }
-        else if (Numerator.Sign != 0 && Denominator.Sign != 0)
-        {
-            sign = Numerator.Sign * Denominator.Sign;
-        }
-        return sign;
+        // 值 = (Whole * Denominator + Numerator) / Denominator。
+        // 不能把各部分的符号直接相乘: 化简后的负带分数(如 -1.5 存为 Whole=-1, Numerator=-1)会得到 (+1)
+        return ((Whole * Denominator) + Numerator).Sign * Denominator.Sign;
     }
 
     /// <inheritdoc />

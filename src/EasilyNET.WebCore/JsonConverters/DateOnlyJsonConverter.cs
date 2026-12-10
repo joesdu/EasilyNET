@@ -1,7 +1,3 @@
-using System.Globalization;
-using System.Text.Json;
-using System.Text.Json.Serialization;
-
 // ReSharper disable UnusedMember.Global
 // ReSharper disable UnusedType.Global
 
@@ -22,29 +18,8 @@ namespace EasilyNET.WebCore.JsonConverters;
 ///  ]]>
 ///  </code>
 /// </example>
-public sealed class DateOnlyJsonConverter : JsonConverter<DateOnly?>
-{
-    /// <inheritdoc />
-    public override DateOnly? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
-    {
-        var str = reader.GetString();
-        return string.IsNullOrWhiteSpace(str)
-                   ? null
-                   : DateOnly.TryParseExact(str, Constant.DateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var result)
-                       ? result
-                       : null;
-    }
-
-    /// <inheritdoc />
-    public override void Write(Utf8JsonWriter writer, DateOnly? value, JsonSerializerOptions options)
-    {
-        if (value.HasValue)
-        {
-            writer.WriteStringValue(value.Value.ToString(Constant.DateFormat, CultureInfo.InvariantCulture));
-        }
-        else
-        {
-            writer.WriteNullValue();
-        }
-    }
-}
+/// <remarks>
+///     <para xml:lang="en">Handles both <c>DateOnly</c> and <c>DateOnly?</c>. Malformed input raises <see cref="System.Text.Json.JsonException" /> (HTTP 400 in ASP.NET Core) instead of silently becoming null.</para>
+///     <para xml:lang="zh">同时处理 <c>DateOnly</c> 与 <c>DateOnly?</c>。非法输入抛出 <see cref="System.Text.Json.JsonException" />(在 ASP.NET Core 中表现为 400),不再静默变为 null。</para>
+/// </remarks>
+public sealed class DateOnlyJsonConverter() : ValueAndNullableJsonConverterFactory<DateOnly>(new DateOnlyValueConverter());
